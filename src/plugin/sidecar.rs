@@ -2,12 +2,13 @@
 //!
 //! The sidecar is the supervisor's child and runs **outside** the container. It
 //! gets a free loopback port, a fresh 32-hex facade token, the mount name and the
-//! manifest's non-secret `config` entries in its environment — and, since the
-//! 2026-11-09 review (H3), nothing beyond a minimal startup allowlist: the
-//! supervisor's environment is cleared first (`env_clear`), then only `PATH`,
-//! `SYSTEMROOT`, `TEMP`, `TMP`, `LOCALAPPDATA`, `USERPROFILE` (the Windows
-//! essentials a Python sidecar's startup needs) and the `SIDECAR_*` values are
-//! re-added — no secret value exists in the POC. Its stdout/stderr go to
+//! manifest's non-secret `config` entries in its environment — and nothing
+//! beyond a minimal startup allowlist: the supervisor's environment is cleared
+//! first (`env_clear`), then only `PATH`, `SYSTEMROOT`, `PROGRAMDATA`, `TEMP`,
+//! `TMP`, `LOCALAPPDATA`, `USERPROFILE` (the Windows essentials a child's
+//! startup needs — `PROGRAMDATA` among them because Windows OpenSSH exits 255
+//! with no output at all when that variable is undefined) and the `SIDECAR_*`
+//! values are re-added — no secret value exists in the POC. Its stdout/stderr go to
 //! `%LOCALAPPDATA%\saife\sidecar-logs\<sid>-<mount>.log` instead of the
 //! session's console, so a chatty sidecar cannot corrupt the workload's output.
 //!
@@ -126,14 +127,23 @@ impl Sidecar {
         // "trustworthy to see everything the supervisor happens to have set".
         // `env_clear` drops it first, then only a minimal startup allowlist is
         // re-added: the Windows essentials the child's runtime needs to
-        // function (`PATH`, `SYSTEMROOT`, `TEMP`, `TMP`, `LOCALAPPDATA`,
-        // `USERPROFILE`) plus the `SIDECAR_*` values the manifest defines.
+        // function (`PATH`, `SYSTEMROOT`, `PROGRAMDATA`, `TEMP`, `TMP`,
+        // `LOCALAPPDATA`, `USERPROFILE`) plus the `SIDECAR_*` values the
+        // manifest defines.
         cmd.args(&manifest.command[1..])
             .current_dir(plugin_dir)
             .env_clear();
+        // `PROGRAMDATA` is on the list because Windows OpenSSH resolves its
+        // system-wide config (`%PROGRAMDATA%\ssh\ssh_config`) and its
+        // machine-wide known-hosts store through that variable, and with the
+        // variable UNDEFINED `ssh.exe` exits 255 without writing a single byte
+        // to stderr — so the ssh-gateway sidecar's failure reached the operator
+        // as a bare "ssh exit 255:". The remaining names are the Windows
+        // essentials a Python sidecar's startup needs.
         for key in [
             "PATH",
             "SYSTEMROOT",
+            "PROGRAMDATA",
             "TEMP",
             "TMP",
             "LOCALAPPDATA",
@@ -667,8 +677,9 @@ mod tests {
     ///
     /// `start` used to inherit the supervisor's whole environment while the module
     /// docstring promised "and nothing else". The fix calls `env_clear` first, then
-    /// re-adds only a minimal startup allowlist (`PATH`, `SYSTEMROOT`, `TEMP`,
-    /// `TMP`, `LOCALAPPDATA`, `USERPROFILE`) on top of the `SIDECAR_*` values the
+    /// re-adds only a minimal startup allowlist (`PATH`, `SYSTEMROOT`,
+    /// `PROGRAMDATA`, `TEMP`, `TMP`, `LOCALAPPDATA`, `USERPROFILE`) on top of
+    /// the `SIDECAR_*` values the
     /// sidecar is meant to read. This test is its regression guard: a sentinel
     /// planted in the supervisor's environment must not reach the child, while
     /// `PATH` and `SIDECAR_FACADE_TOKEN` must.
@@ -756,6 +767,19 @@ HTTPServer(("127.0.0.1", int(os.environ["SIDECAR_PORT"])), H).serve_forever()
         assert!(
             env.contains_key("SIDECAR_FACADE_TOKEN"),
             "the facade token must still be present"
+        );
+        // Windows OpenSSH (`ssh.exe`) refuses to start with the variable
+        // undefined — it resolves its system-wide config and known-hosts store
+        // through `%PROGRAMDATA%\ssh`, and when the variable is missing it
+        // exits 255 without any stderr. The ssh-gateway sidecar is exactly the
+        // child that bites, so `PROGRAMDATA` belongs on the same allowlist as
+        // `USERPROFILE`. Passed through verbatim, never read from elsewhere.
+        assert_eq!(
+            env.get("PROGRAMDATA").map(String::as_str),
+            std::env::var_os("PROGRAMDATA")
+                .map(|v| v.to_string_lossy().into_owned())
+                .as_deref(),
+            "the sidecar must see the supervisor's PROGRAMDATA, or ssh dies silently"
         );
 
         // SAFETY: removes the sentinel set above; the environment is as found.
