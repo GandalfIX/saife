@@ -6198,6 +6198,157 @@
         assert_eq!(leaf["reason"], "facade_operation_not_declared");
     }
 
+    /// A `PATH/*` declaration is a prefix declaration: it matches everything below
+    /// it and carries the workload's query string, which is what an HTTP gateway
+    /// route needs. An exact declaration keeps its old meaning (no query).
+    #[test]
+    fn a_prefix_declaration_matches_below_its_path_and_carries_the_query() {
+        use crate::plugin::{FacadeRegistry, FacadeTarget, Operation};
+        let reg = FacadeRegistry::new();
+        reg.insert(FacadeTarget {
+            mount: "jira".into(),
+            port: 1234,
+            token: "t".into(),
+            operations: vec![
+                Operation {
+                    method: "GET".into(),
+                    path: "/rest/api/3/*".into(),
+                },
+                // Declared exactly as well: the exact entry wins, so its no-query
+                // semantics survive inside a wildcard.
+                Operation {
+                    method: "GET".into(),
+                    path: "/rest/api/3/status".into(),
+                },
+            ],
+        })
+        .unwrap();
+
+        for (path, want_query) in [
+            ("/rest/api/3/issue/ABC-1", true),
+            ("/rest/api/3/issue/ABC-1?fields=key", true),
+            ("/rest/api/3/status", false),
+            ("/rest/api/3/status?verbose=1", false),
+        ] {
+            match facade_action(&reg, "jira.sandbox.invalid", "GET", path) {
+                FacadeAction::Relay { mount, forward_query, .. } => {
+                    assert_eq!(mount, "jira");
+                    assert_eq!(forward_query, want_query, "query policy for {path}");
+                }
+                other => panic!("{path} must relay, got {other:?}"),
+            }
+        }
+
+        for path in ["/rest/api/3", "/rest/api/4/x", "/elsewhere"] {
+            assert!(
+                matches!(
+                    facade_action(&reg, "jira.sandbox.invalid", "GET", path),
+                    FacadeAction::OperationNotDeclared
+                ),
+                "a prefix declaration settles on its own slash: {path}"
+            );
+        }
+        assert!(
+            matches!(
+                facade_action(&reg, "jira.sandbox.invalid", "POST", "/rest/api/3/issue"),
+                FacadeAction::OperationNotDeclared
+            ),
+            "the prefix declaration names a method: POST is not declared"
+        );
+    }
+
+    /// The client's fields are curated, not forwarded: a credential, a cookie or a
+    /// forged facade token must never reach the deputy, and a duplicated field must
+    /// not reach it twice.
+    #[test]
+    fn only_allow_listed_client_fields_are_forwarded_to_the_sidecar() {
+        let head = "POST http://jira.sandbox.invalid/rest/api/3/issue HTTP/1.1\r\n\
+                    Host: jira.sandbox.invalid\r\n\
+                    Content-Type: application/json\r\n\
+                    Authorization: Bearer smuggled-credential\r\n\
+                    Cookie: session=abc\r\n\
+                    Proxy-Authorization: Basic Zm9yZ2Vk\r\n\
+                    X-Facade-Token: forged-token\r\n\
+                    Content-Type: text/plain\r\n\
+                    Accept: */*\r\n\
+                    \r\n";
+        let forwarded = facade_forwarded_headers(head);
+        assert_eq!(
+            forwarded,
+            vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("accept".to_string(), "*/*".to_string()),
+            ]
+        );
+        let rendered = format!("{forwarded:?}");
+        for forbidden in ["smuggled", "session=abc", "Zm9yZ2Vk", "forged-token"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "{forbidden} must never reach the sidecar: {rendered}"
+            );
+        }
+    }
+
+    /// End to end: a prefix-declared POST arrives with its method, query, body and
+    /// allow-listed fields, while the client's credential stays behind.
+    #[test]
+    fn a_prefix_declaration_relays_method_query_and_allow_listed_fields() {
+        use crate::plugin::Operation;
+        let (sidecar_port, seen) = fake_sidecar_with_body("ok");
+        let (dialog, _calls) = recording_dialog(Ok(deny_once_result()));
+        let t = t36_setup("facade-prefix-relay", &[], &[], dialog);
+        let mut target = facade_target("jira", sidecar_port, "facadetoken");
+        target.operations = vec![Operation {
+            method: "POST".into(),
+            path: "/rest/api/3/*".into(),
+        }];
+        t.handle.ctx.facade.insert(target).unwrap();
+
+        // `auth_header()` carries its own trailing CRLF, so its line ends where
+        // it says it does; every other field is a line of its own.
+        let request = format!(
+            "POST http://jira.sandbox.invalid/rest/api/3/issue?notify=true HTTP/1.1\r\n\
+             {}Content-Type: application/json\r\n\
+             Authorization: Bearer smuggled-credential\r\n\
+             Cookie: session=abc\r\n\
+             Content-Length: 2\r\n\
+             \r\n\
+             {{}}",
+            auth_header()
+        );
+        let resp = exchange(t.port, &request);
+
+        assert!(
+            resp.starts_with("HTTP/1.0 200"),
+            "the relayed POST must be answered: {resp}"
+        );
+
+        let heads = seen.lock().unwrap().clone();
+        let head = heads.first().expect("the sidecar must see the request");
+        assert!(
+            head.starts_with("POST /rest/api/3/issue?notify=true HTTP/1.0\r\n"),
+            "the sidecar must receive the method AND the query: {head}"
+        );
+        assert!(
+            head.contains("content-type: application/json"),
+            "an allow-listed field must reach the sidecar: {head}"
+        );
+        assert!(
+            !head.contains("smuggled-credential") && !head.contains("session=abc"),
+            "the client's credential must not reach the deputy: {head}"
+        );
+        assert!(
+            head.contains("Content-Length: 2"),
+            "the supervisor frames the body it forwards: {head}"
+        );
+        // The audit leaf names what was ASKED FOR, query included.
+        let text = std::fs::read_to_string(crate::audit::audit_log_path(&t.sid)).unwrap();
+        assert!(
+            text.contains("/rest/api/3/issue?notify=true"),
+            "the audit must record the requested path: {text}"
+        );
+    }
+
     /// A one-shot HTTP/1.0 sidecar stand-in: records the request head it received
     /// and answers a fixed body. Blocking, on a std thread — the proxy connects to
     /// it from a tokio task, exactly as it reaches the real sidecar.
@@ -6344,7 +6495,7 @@
             "a method that is not a token cannot be put on a request line"
         );
         match facade_action(&reg, "TNGTECH.sandbox.invalid", "GET", "/") {
-            FacadeAction::Relay { mount, target } => {
+            FacadeAction::Relay { mount, target, .. } => {
                 assert_eq!(mount, "tngtech", "the mount is the registry's spelling");
                 assert_eq!(target.port, 4321);
             }

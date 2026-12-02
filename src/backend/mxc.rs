@@ -380,7 +380,23 @@ fn run_mxc_session(
                 return Ok(EXIT_PLUGIN_REFUSED);
             }
         };
-        let sidecar = match plugin::sidecar::Sidecar::start(&loaded.dir, &loaded.manifest, sid) {
+        // Resolve the manifest's declared secret NAMES before anything spawns: a
+        // required name with no stored value refuses the session here, and the
+        // value it reads crosses exactly one boundary (the sidecar's environment).
+        let secrets =
+            match crate::secret::resolve(&loaded.manifest, &crate::secret::CredManStore::new()) {
+                Ok(secrets) => secrets,
+                Err(e) => {
+                    eprintln!("[saife] plugin '{name}' refused: {e:#}");
+                    return Ok(EXIT_PLUGIN_REFUSED);
+                }
+            };
+        let sidecar = match plugin::sidecar::Sidecar::start(
+            &loaded.dir,
+            &loaded.manifest,
+            sid,
+            secrets,
+        ) {
             Ok(sidecar) => sidecar,
             Err(e) => {
                 eprintln!("[saife] plugin '{name}' refused: {e:#}");

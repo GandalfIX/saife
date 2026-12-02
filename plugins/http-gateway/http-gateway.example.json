@@ -1,0 +1,38 @@
+{
+  "routes": {
+    "jira": {
+      "origin": "https://acme.atlassian.net",
+      "auth": {
+        "type": "basic",
+        "user": "saife-bot@acme.example",
+        "secret": "JIRA_API_TOKEN"
+      },
+      "methods": ["GET", "POST"],
+      "path_allow": ["/rest/api/3/"],
+      "path_deny": [
+        "/rest/api/3/user",
+        "/rest/api/3/audit",
+        "/rest/api/3/applicationrole",
+        "/rest/api/3/permissions"
+      ],
+      "timeout_s": 60
+    },
+    "github": {
+      "origin": "https://api.github.com",
+      "auth": {
+        "type": "bearer",
+        "secret": "GITHUB_TOKEN"
+      },
+      "methods": ["GET"],
+      "path_allow": ["/repos/acme/"],
+      "timeout_s": 30
+    },
+    "lab": {
+      "origin": "http://192.168.1.20:8000",
+      "insecure": true,
+      "auth": { "type": "none" },
+      "methods": ["GET"],
+      "path_allow": ["/health"]
+    }
+  }
+}

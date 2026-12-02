@@ -604,6 +604,13 @@ pub enum Cmd {
         subcommand: RunnerSub,
     },
 
+    /// Store and inspect plugin credentials. Values live in Windows Credential
+    /// Manager under `saife/<plugin>/<NAME>`; they never enter a session.
+    Secret {
+        #[command(subcommand)]
+        subcommand: SecretSub,
+    },
+
     /// Check host compatibility and feature availability.
     Setup {
         /// Only check and report; do not make changes.
@@ -667,6 +674,33 @@ pub enum RunnerSub {
         /// Project whose Gradle wrapper and dependencies to fetch (default: cwd).
         #[arg(default_value = ".")]
         project: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SecretSub {
+    /// Store a value for a plugin's declared secret.
+    ///
+    /// The value is read from standard input, never from an argument: an
+    /// argument is visible in the process list and lands in the shell history.
+    /// `echo <value> | saife secret set jira API_TOKEN` or just the bare command
+    /// and paste it.
+    Set {
+        /// Plugin name: the manifest's `name`, which is also its directory.
+        plugin: String,
+        /// Declared secret name, uppercase (`API_TOKEN`).
+        name: String,
+    },
+    /// List stored secrets: plugin, name and an 8-character fingerprint.
+    List {
+        /// Only this plugin's entries.
+        #[arg(long, value_name = "PLUGIN")]
+        plugin: Option<String>,
+    },
+    /// Remove a stored value.
+    Delete {
+        plugin: String,
+        name: String,
     },
 }
 

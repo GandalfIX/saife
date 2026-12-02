@@ -584,8 +584,8 @@ grant to add — `--allow-domain` is not what buys the socket.
 ### The sample: `tngtech`
 
 `plugins/tngtech/` in this repository is a stdlib-only Python sidecar that serves
-`https://www.tngtech.com/` at `GET /`; `GET /status` is its health probe. It
-proves the transport end to end before any secret handling exists.
+`https://www.tngtech.com/` at `GET /`; `GET /status` is its health probe. It is
+the minimal transport proof: one fetch, one path, no secret.
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.saife\plugins" | Out-Null
@@ -614,17 +614,69 @@ with exit code **5** and one line naming the plugin and the reason, e.g.
 There is no "run without it" fallback. Sidecars are killed on every exit path,
 before the proxy that routes to them goes away.
 
-What the facade carries today: `GET` only (anything else is
-`501 facade_method_unsupported`), an undeclared mount is `404 facade_unknown_mount`,
-and `CONNECT <mount>.sandbox.invalid:443` is `403 facade_requires_http` so TLS
-cannot be tunnelled past the check. Every facade request writes one audit leaf:
+What the facade carries: every `(method, path)` the manifest declares. A path may
+end in `*`, which declares a prefix (`/rest/api/3/*`); an exact path carries no
+query, a prefix declaration carries the workload's query string. An undeclared
+mount is `404 facade_unknown_mount`, an undeclared method or path is
+`403 facade_operation_not_declared`, and `CONNECT <mount>.sandbox.invalid:443` is
+`403 facade_requires_http` so TLS cannot be tunnelled past the check. Every facade request writes one audit leaf:
 
 ```powershell
 saife audit show <sid> --filter 'op=FACADE'
 ```
 
-Not in this POC: secret resolution, non-GET methods, per-operation enforcement by
-the supervisor, AppContainer wiring, and `saife plugin list`.
+A request body up to 1 MiB is relayed. The client's own fields are not, apart
+from a small allow-list — `content-type`, `accept`, `accept-language`, `if-match`,
+`if-none-match`, `range`, `x-atlassian-token`, `user-agent` — so a workload
+cannot hand a credential, a cookie or a framing field to the deputy.
+
+### Secrets
+
+A manifest declares the secret **names** its sidecar needs. The values live in
+Windows Credential Manager under `saife/<plugin>/<NAME>` and never enter the
+session.
+
+```powershell
+echo <value> | saife secret set http-gateway JIRA_API_TOKEN  # stdin, never argv
+saife secret list                                    # plugin, name, fingerprint
+saife secret delete http-gateway JIRA_API_TOKEN
+```
+
+A required name with no stored value refuses the session before any process
+starts (`secret_missing{<plugin>/<NAME>}`); an optional one is skipped. The value
+reaches the sidecar as `SIDECAR_SECRET_<NAME>`. When any secret is present, the
+sidecar's stdout and stderr are piped through a redactor before they reach the
+session log, so a sidecar that prints its environment cannot put the value in a
+file the workload can read.
+
+The value type is built so the accident cannot happen: no `Serialize`, `Debug`
+and `Display` print `<redacted>`, and the bytes are zeroed on drop.
+
+### The gateway: `http-gateway`
+
+`plugins/http-gateway/` is a credentialed forwarder. A route table names an
+origin, an auth shape and a secret name; the workload calls
+`http://web.sandbox.invalid/<route>/<path>` and the sidecar makes the real request
+with the credential attached.
+
+```powershell
+Copy-Item -Recurse -Force plugins\http-gateway "$env:USERPROFILE\.saife\plugins\"
+Copy-Item plugins\http-gateway\http-gateway.example.json "$env:USERPROFILE\.saife\http-gateway.json"
+echo <token> | target\debug\saife.exe secret set http-gateway JIRA_API_TOKEN
+target\debug\saife.exe run --no-prompt --plugin http-gateway -- powershell
+# inside the session:
+curl.exe "http://web.sandbox.invalid/jira/rest/api/3/issue/ABC-1"
+```
+
+It is not an API client: it does not parse JQL and does not shape responses. The
+authority a caller gets is the credential's authority, so narrow the credential
+at the provider (a service account with access to three projects, a scoped token
+with `read:jira-work` only). The route's `path_deny` list is a mistake filter, not
+the security boundary. `plugins/http-gateway/README.md` has the schema and the
+refusal vocabulary.
+
+Still missing: per-operation enforcement inside a service-specific sidecar, OAuth
+token refresh, and `saife plugin list`.
 
 ---
 

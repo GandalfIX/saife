@@ -27,6 +27,10 @@ jobs:
       - run: pwsh -NoProfile -File packaging/tests/check-devtools.ps1
       - run: cargo test --bin saife
       - run: cargo test --bin saife --no-default-features
+      # The gateway sidecar's policy functions are Python: route validation, the
+      # path allow/deny rules and the credential field all live there, so cargo
+      # cannot see them. They are the plugin's only security control; run them.
+      - run: python -m unittest discover -s plugins/http-gateway -p "test_*.py"
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo build --release --bin saife --bin saife-launch

@@ -33,7 +33,7 @@
 //! `Drop` therefore makes a sidecar unable to outlive the supervisor that routes
 //! to it — including on every early return between spawn and the workload's exit.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -80,9 +80,20 @@ impl Sidecar {
     /// turns into exit code 5: `sidecar_port_unavailable`,
     /// `sidecar_log_unavailable`, `sidecar_command_not_found`,
     /// `sidecar_command_not_exe`, `sidecar_spawn_failed`, `sidecar_unhealthy{mount}`.
-    pub fn start(plugin_dir: &Path, manifest: &PluginManifest, sid: &str) -> Result<Self> {
+    pub fn start(
+        plugin_dir: &Path,
+        manifest: &PluginManifest,
+        sid: &str,
+        secrets: Vec<crate::secret::ResolvedSecret>,
+    ) -> Result<Self> {
         // The only place a real process-table implementation is created.
-        Self::spawn_with(plugin_dir, manifest, sid, Box::new(Win32ProcOps))
+        Self::spawn_with(
+            plugin_dir,
+            manifest,
+            sid,
+            secrets,
+            Box::new(Win32ProcOps),
+        )
     }
 
     /// `start` with the process-table effects supplied by the caller.
@@ -95,6 +106,7 @@ impl Sidecar {
         plugin_dir: &Path,
         manifest: &PluginManifest,
         sid: &str,
+        secrets: Vec<crate::secret::ResolvedSecret>,
         ops: Box<dyn ProcOps>,
     ) -> Result<Self> {
         let port = free_loopback_port()?;
@@ -134,9 +146,19 @@ impl Sidecar {
         cmd.env("SIDECAR_PORT", port.to_string())
             .env("SIDECAR_FACADE_TOKEN", &token)
             .env("SIDECAR_MOUNT", &manifest.mount)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr));
+            // The plugin's own name, which is also its CredMan namespace: a
+            // sidecar that reads the store itself (rather than receiving
+            // `SIDECAR_SECRET_*`) must key by the name the operator used with
+            // `saife secret set`, and the mount is a different label.
+            .env("SIDECAR_PLUGIN", &manifest.name)
+            .stdin(Stdio::null());
+        // The credential boundary: the value arrives here as a `SecretValue`, is
+        // written into the child's environment block by `Command::env`, and is
+        // never rendered anywhere else. The sidecar is outside the container, so
+        // this is the only process that ever holds it.
+        for secret in &secrets {
+            cmd.env(secret.env_name(), secret.value.expose());
+        }
         for (key, value) in &manifest.config {
             cmd.env(format!("SIDECAR_CFG_{}", env_key(key)), value);
         }
@@ -145,6 +167,17 @@ impl Sidecar {
         // "every config entry is an env var" true.
         if let Some(upstream) = manifest.config.get("upstream") {
             cmd.env("SIDECAR_UPSTREAM", upstream);
+        }
+        // With a secret in the environment the log is no longer a raw file
+        // handle: a sidecar that crashes with its environment in the dump would
+        // put the credential in `%LOCALAPPDATA%\saife\sidecar-logs`, which the
+        // workload can read. A secret-free plugin keeps the direct handle, so the
+        // shipped plugins' behaviour and their tests are unchanged.
+        let redact_log = !secrets.is_empty();
+        if redact_log {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        } else {
+            cmd.stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
         }
 
         // Created BEFORE the spawn: the job outlives every early return below,
@@ -163,7 +196,7 @@ impl Sidecar {
                 None
             }
         };
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             anyhow::anyhow!(
                 "sidecar_spawn_failed{{{}}}: {}: {e} (log: {})",
                 manifest.mount,
@@ -171,6 +204,23 @@ impl Sidecar {
                 log_path.display()
             )
         })?;
+        if redact_log {
+            // Both pipes are drained for the child's whole life: a full pipe
+            // buffer would block the sidecar's next write, so the reader thread is
+            // not optional once the handles are pipes.
+            let shared = std::sync::Arc::new(
+                secrets
+                    .into_iter()
+                    .map(|s| (s.name, s.value))
+                    .collect::<Vec<_>>(),
+            );
+            if let Some(pipe) = child.stdout.take() {
+                spawn_log_redactor(pipe, open_log(&log_path)?, std::sync::Arc::clone(&shared));
+            }
+            if let Some(pipe) = child.stderr.take() {
+                spawn_log_redactor(pipe, open_log(&log_path)?, shared);
+            }
+        }
         if let Some(job) = job.as_ref() {
             // The direct child first: from here on, anything IT starts is in the
             // job automatically. Then adopt what the launcher already started —
@@ -383,6 +433,76 @@ fn open_log(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("sidecar_log_unavailable: {}", path.display()))
 }
 
+/// The longest run without a newline that is buffered before it is written
+/// anyway: a sidecar that streams a progress bar or a binary dump must not be
+/// able to make the reader thread allocate without bound.
+const MAX_LOG_LINE: usize = 64 * 1024;
+
+/// Copy one child pipe to the log file, replacing every secret value with a
+/// marker on the way.
+///
+/// The thread is detached and drains until the pipe closes, which is when the
+/// child (and everything it started) is gone. It must drain, not discard: an
+/// unread pipe fills and the sidecar blocks on its next write.
+fn spawn_log_redactor<R: Read + Send + 'static>(
+    pipe: R,
+    file: std::fs::File,
+    secrets: std::sync::Arc<Vec<(String, crate::secret::SecretValue)>>,
+) {
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(pipe);
+        let mut out = file;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            // `take` caps one read at `MAX_LOG_LINE`, so a line that never ends
+            // is written in 64 KiB pieces instead of growing this buffer.
+            let read = (&mut reader)
+                .take(MAX_LOG_LINE as u64)
+                .read_until(b'\n', &mut buf);
+            match read {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = redact_secret_bytes(&buf, &secrets);
+                    if out.write_all(&line).is_err() || out.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Replace every occurrence of every secret value with `<redacted:NAME>`.
+///
+/// Byte-wise on purpose: the log carries whatever the sidecar wrote, including
+/// invalid UTF-8 (a Python traceback quoting a latin-1 byte). A `String`
+/// conversion would either fail or drop replacement characters into a message the
+/// operator needs to read verbatim.
+fn redact_secret_bytes(buf: &[u8], secrets: &[(String, crate::secret::SecretValue)]) -> Vec<u8> {
+    let mut line = buf.to_vec();
+    for (name, value) in secrets {
+        let needle = value.expose().as_bytes();
+        if needle.is_empty() {
+            continue;
+        }
+        let marker = format!("<redacted:{name}>").into_bytes();
+        let mut out = Vec::with_capacity(line.len());
+        let mut i = 0;
+        while i < line.len() {
+            if line[i..].starts_with(needle) {
+                out.extend_from_slice(&marker);
+                i += needle.len();
+            } else {
+                out.push(line[i]);
+                i += 1;
+            }
+        }
+        line = out;
+    }
+    line
+}
+
 /// Poll the health probe until it answers 2xx or the budget runs out.
 fn wait_healthy(port: u16, health: &HealthSpec) -> Result<()> {
     let deadline = Instant::now() + Duration::from_millis(health.timeout_ms);
@@ -562,6 +682,7 @@ HTTPServer(("127.0.0.1", int(os.environ["SIDECAR_PORT"])), H).serve_forever()
             &dir,
             &manifest,
             &format!("h3-env-{}", nanos()),
+            Vec::new(),
             Box::new(NoProcOps),
         )
         .expect("the fixture sidecar must answer its health probe");
@@ -590,6 +711,291 @@ HTTPServer(("127.0.0.1", int(os.environ["SIDECAR_PORT"])), H).serve_forever()
         // SAFETY: removes the sentinel set above; the environment is as found.
         unsafe { std::env::remove_var(&sentinel) };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The shipped `http-gateway` plugin, end to end and hermetic: a real Python
+    /// sidecar, a real route table, a real credential and a real HTTP origin on
+    /// loopback.
+    ///
+    /// Proves the three claims that make the gateway worth having: the credential
+    /// reaches the ORIGIN, the workload's own credential never reaches the sidecar,
+    /// and the route table's path policy is enforced before a socket is opened.
+    #[test]
+    fn the_http_gateway_relays_a_declared_request_with_its_credential() {
+        const TOKEN: &str = "lab-token-5951";
+        let plugin_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/http-gateway");
+        assert!(
+            plugin_dir.join("sidecar.py").is_file(),
+            "the http-gateway plugin must ship beside the crate: {}",
+            plugin_dir.display()
+        );
+
+        // A one-shot origin that records what it received.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin_port = listener.local_addr().unwrap().port();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_in_thread = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                use std::io::Read;
+                sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut head = Vec::new();
+                let mut one = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match sock.read(&mut one) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => head.push(one[0]),
+                    }
+                }
+                seen_in_thread
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                let _ = sock.write_all(
+                    b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+                );
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "sandbox-http-gateway-{}-{}",
+            std::process::id(),
+            nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let routes = dir.join("routes.json");
+        std::fs::write(
+            &routes,
+            serde_json::json!({
+                "routes": {
+                    "lab": {
+                        "origin": format!("http://127.0.0.1:{origin_port}"),
+                        "insecure": true,
+                        "auth": {"type": "header", "name": "X-Api-Key", "secret": "LAB_TOKEN"},
+                        "methods": ["GET"],
+                        "path_allow": ["/"],
+                        "path_deny": ["/admin"],
+                        "timeout_s": 20
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let manifest = crate::plugin::read_manifest(
+            &{
+                let body = serde_json::json!({
+                    "schema_version": 1,
+                    "name": "httpgw",
+                    "mount": "web",
+                    "command": ["python", "sidecar.py"],
+                    "health": {"path": "/status", "timeout_ms": 20000, "interval_ms": 100},
+                    "operations": [{"method": "GET", "path": "/*"}],
+                    "config": {"routes_file": routes.display().to_string()}
+                })
+                .to_string();
+                std::fs::write(dir.join("plugin.json"), body).unwrap();
+                dir.join("plugin.json")
+            },
+            "httpgw",
+        )
+        .expect("the gateway fixture manifest");
+
+        // The fixture manifest lives outside the plugin directory (the sidecar's
+        // cwd), so the manifest is read from `dir` and the cwd is the real plugin.
+        let sidecar = Sidecar::start(
+            &plugin_dir,
+            &manifest,
+            &format!("httpgw-{}", nanos()),
+            vec![crate::secret::ResolvedSecret {
+                name: "LAB_TOKEN".to_string(),
+                value: crate::secret::SecretValue::new(TOKEN),
+            }],
+        )
+        .expect("the gateway sidecar must answer its health probe");
+        let port = sidecar.port();
+        let token = sidecar.facade_target().token;
+
+        // A declared route reaches the origin with the credential.
+        let request = format!(
+            "GET /lab/hello?x=1 HTTP/1.0\r\nHost: web\r\nX-Facade-Token: {token}\r\n\r\n"
+        );
+        let response = exchange(port, &request);
+        assert!(
+            response.contains("hello"),
+            "the origin's body must come back: {response}"
+        );
+        let heads = seen.lock().unwrap().clone();
+        let head = heads.first().expect("the origin must be dialled exactly once");
+        assert!(
+            head.starts_with("GET /hello?x=1 HTTP/1.1\r\n"),
+            "the route's path and query must reach the origin: {head}"
+        );
+        assert!(
+            head.to_ascii_lowercase().contains("x-api-key: ") && head.contains(TOKEN),
+            "the route's credential must reach the origin: {head}"
+        );
+        assert!(
+            !head.contains("X-Facade-Token"),
+            "the facade token must not travel to the origin: {head}"
+        );
+
+        // A path the table denies is refused before any dial.
+        let denied = exchange(
+            port,
+            &format!("GET /lab/admin/users HTTP/1.0\r\nHost: web\r\nX-Facade-Token: {token}\r\n\r\n"),
+        );
+        assert!(
+            denied.starts_with("HTTP/1.0 403") && denied.contains("path_not_allowed"),
+            "a denied path must be refused: {denied}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a refused path must never reach the origin"
+        );
+
+        let log = std::fs::read_to_string(sidecar.log_path()).unwrap_or_default();
+        assert!(!log.contains(TOKEN), "the sidecar log leaked the credential: {log}");
+        assert!(
+            log.contains("\"route\":\"lab\""),
+            "the request must be logged with its route: {log}"
+        );
+
+        drop(sidecar);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    
+
+    /// A declared secret reaches the sidecar's environment and nowhere else.
+    ///
+    /// Two claims in one leg, because they are one property: the sidecar (outside
+    /// the container) must see `SIDECAR_SECRET_<NAME>`, and the log it writes into
+    /// `%LOCALAPPDATA%\saife\sidecar-logs` — which the workload CAN read — must
+    /// carry a marker instead of the value even when the sidecar prints it.
+    #[test]
+    fn a_declared_secret_reaches_the_sidecar_and_the_log_redacts_it() {
+        const VALUE: &str = "s3cr3t-live-value-4711";
+        let dir = std::env::temp_dir().join(format!(
+            "sandbox-plugin-secret-{}-{}",
+            std::process::id(),
+            nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Prints the value to BOTH streams before it answers health, so the log
+        // is written before the gate passes.
+        std::fs::write(
+            dir.join("sidecar.py"),
+            r#"import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+value = os.environ.get("SIDECAR_SECRET_API_TOKEN", "<missing>")
+with open(os.environ["SIDECAR_CFG_ENVDUMP"], "w", encoding="utf-8") as fh:
+    json.dump(dict(os.environ), fh)
+print("starting with token=" + value, flush=True)
+print("stderr token=" + value, file=sys.stderr, flush=True)
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *_a):
+        pass
+
+HTTPServer(("127.0.0.1", int(os.environ["SIDECAR_PORT"])), H).serve_forever()
+"#,
+        )
+        .unwrap();
+        let dump = dir.join("env.json");
+        let body = serde_json::json!({
+            "schema_version": 1,
+            "name": "secretone",
+            "mount": "secretone",
+            "command": ["python", "sidecar.py"],
+            "health": {"path": "/status", "timeout_ms": 20000, "interval_ms": 100},
+            "operations": [{"method": "GET", "path": "/"}],
+            "secrets": [{"name": "API_TOKEN", "required": true}],
+            "config": {"envdump": dump.display().to_string()}
+        })
+        .to_string();
+        std::fs::write(dir.join(crate::plugin::PLUGIN_ENTRY), body).unwrap();
+        let manifest =
+            crate::plugin::read_manifest(&dir.join(crate::plugin::PLUGIN_ENTRY), "secretone")
+                .expect("the secret fixture manifest");
+
+        let sidecar = Sidecar::start(
+            &dir,
+            &manifest,
+            &format!("secret-env-{}", nanos()),
+            vec![crate::secret::ResolvedSecret {
+                name: "API_TOKEN".to_string(),
+                value: crate::secret::SecretValue::new(VALUE),
+            }],
+        )
+        .expect("the fixture sidecar must answer its health probe");
+        let log_path = sidecar.log_path().to_path_buf();
+        drop(sidecar);
+
+        let env: std::collections::HashMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(&dump).expect("the sidecar must dump its environment"),
+        )
+        .expect("the dump must be a JSON object of strings");
+        assert_eq!(
+            env.get("SIDECAR_SECRET_API_TOKEN").map(String::as_str),
+            Some(VALUE),
+            "the sidecar must receive its declared secret under its own name"
+        );
+
+        // The redactor is a thread: wait for it to flush rather than assuming it
+        // won the race with this read.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut log = String::new();
+        while Instant::now() < deadline {
+            log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("<redacted:API_TOKEN>") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !log.contains(VALUE),
+            "the sidecar log leaked the secret: {log}"
+        );
+        assert!(
+            log.contains("<redacted:API_TOKEN>"),
+            "the log must show that a value was redacted: {log}"
+        );
+        // stdout AND stderr go through the redactor, not just one of them.
+        assert_eq!(
+            log.matches("<redacted:API_TOKEN>").count(),
+            2,
+            "both streams must be redacted: {log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn redaction_replaces_every_occurrence_of_every_secret() {
+        let secrets = vec![
+            (
+                "API_TOKEN".to_string(),
+                crate::secret::SecretValue::new("tok-123"),
+            ),
+            ("USER".to_string(), crate::secret::SecretValue::new("bot@example.test")),
+        ];
+        let line = b"auth=Basic tok-123:tok-123 user=bot@example.test\n";
+        let redacted = redact_secret_bytes(line, &secrets);
+        let text = String::from_utf8(redacted).unwrap();
+        assert_eq!(
+            text,
+            "auth=Basic <redacted:API_TOKEN>:<redacted:API_TOKEN> user=<redacted:USER>\n"
+        );
     }
 
     /// LIVE (`-- --ignored`): the real `tngtech` plugin, the real proxy, the real
@@ -622,7 +1028,7 @@ HTTPServer(("127.0.0.1", int(os.environ["SIDECAR_PORT"])), H).serve_forever()
         assert_eq!(loaded.manifest.mount, "tngtech");
 
         // (a) the health gate: `start` returns only after /status answered 2xx.
-        let sidecar = Sidecar::start(&loaded.dir, &loaded.manifest, &sid)
+        let sidecar = Sidecar::start(&loaded.dir, &loaded.manifest, &sid, Vec::new())
             .expect("the sidecar must become healthy");
         let sidecar_port = sidecar.port();
         let log_path = sidecar.log_path().to_path_buf();
@@ -780,7 +1186,7 @@ HTTPServer(("127.0.0.1", int(os.environ["SIDECAR_PORT"])), H).serve_forever()
         assert_eq!(manifest.mount, "build");
 
         let sid = format!("stream-live-{}-{}", std::process::id(), nanos());
-        let sidecar = Sidecar::start(&dir, &manifest, &sid).expect("the sidecar must be healthy");
+        let sidecar = Sidecar::start(&dir, &manifest, &sid, Vec::new()).expect("the sidecar must be healthy");
         let registry = Arc::new(crate::plugin::FacadeRegistry::new());
         registry
             .insert(sidecar.facade_target())
