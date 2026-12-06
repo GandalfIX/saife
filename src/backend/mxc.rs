@@ -248,6 +248,9 @@ fn run_mxc_session(
         } else {
             audit::session_start::LOOPBACK_CLOSED
         })
+        // The egress posture the listener enforces, recorded before the child
+        // exists like every other fact on this leaf.
+        .with_network(net_cfg)
         // The credential posture this session launches with, resolved through
         // the same `effective_denies` the filesystem policy used - so the leaf
         // cannot describe an exposure the launch does not have.

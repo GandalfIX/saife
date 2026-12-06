@@ -12,6 +12,7 @@ session, and it answers in one request.
 ```powershell
 saife-caps card                                   # what this session was given
 saife-caps check C:\work\repo\src\main.rs write   # one path, one mode
+saife-caps host crates.io                         # may I reach this host?
 ```
 
 Answer for one path:
@@ -33,6 +34,12 @@ Answer for one path:
 exposure has to be decided by the operator, before the session starts. `unlisted` is
 the default no, which the operating system may still allow for its own system
 directories. That is why a read there can work without a grant.
+
+A host answer reads the same way: `granted` means an allow-list entry covers the name.
+It is a NAME-level answer; the proxy still checks the address the name resolves to, so a
+`granted` host can still be refused at connect time. `unlisted` says either
+`would_prompt` (the session would ask the operator, and a headless session denies) or
+`no_grant`.
 
 Exit codes, if you would rather branch than parse:
 
@@ -59,6 +66,12 @@ Exit codes, if you would rather branch than parse:
    it is not interesting to anyone reading your output later.
 6. Never treat an answer as permission you did not have. The answer describes the
    session; it does not grant anything.
+
+## The card is a summary, not a plan
+
+`saife-caps card` answers "what was this session given". Read it once, keep the write
+roots in mind, and ask about individual paths as you go. Do not paste it into your
+output: it is a map of one session and it is noise to whoever reads you later.
 
 ## When the command says the mount is missing
 

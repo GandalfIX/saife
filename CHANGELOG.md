@@ -8,6 +8,29 @@ minor release may break the profile schema; the error message names the fix.
 
 ## [Unreleased]
 
+### Added
+
+- **A session can be asked what it allows: `caps.sandbox.invalid`.** A local facade mount (no
+  sidecar, no port, no token) answers two declared operations from the policy the session
+  actually applied: `GET /` for the card (write roots, read-only roots, denied CLASSES, network
+  posture, limits) and `GET /check?path=<abs>&mode=read|write|exec`, or `host=<name>&mode=connect`
+  for egress. The verdict is three-valued - `granted`, `denied` (a rule names the path, and only
+  its class is reported), `unlisted` (no rule: default deny, which the OS may still allow) - and
+  the filesystem comparison is the same `path_covers` the launch pre-flight uses. The path is
+  never opened, so the oracle cannot be used to test for existence. A blocked session binds the
+  listener it already had a path for, carrying the `blocked` posture, so the mount costs no
+  egress grant. `--no-capabilities` removes the mount. The agent-facing skill and shim are in
+  `contrib/opencode-skill/saife-caps/`; the design record is
+  `docs/plans/2026-12-06-capability-oracle.md`.
+- **The `SESSION_START` leaf records the egress posture** (`net_posture`, `net_allow`), beside the
+  filesystem policy it already recorded, so "could this session reach the network?" is answerable
+  from the audit chain alone.
+- **`saife ps --json` shows what each session was given**, read from that leaf: write and
+  read-only roots, denied classes, network posture. `saife ps --all` lists every session rather
+  than the newest. A leaf with no recorded policy yields a session with no `capabilities` key -
+  "not recorded", never "allowed nothing". The long-standing `running` field is gone: nothing
+  measured it and it always said `false`.
+
 ### Changed
 
 - **The test suite no longer listens on a non-loopback address.** The forward-path fixtures served

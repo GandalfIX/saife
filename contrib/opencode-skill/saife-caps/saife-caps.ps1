@@ -8,6 +8,7 @@
   usage: saife-caps                       # the session card
          saife-caps card
          saife-caps check <absolute-path> [read|write|exec]
+         saife-caps host <name>            # may I reach this host?
 
   exit: 0 granted, 2 unlisted, 3 denied, 1 the question could not be asked
 #>
@@ -43,14 +44,33 @@ switch ($Action) {
             Fail "'check' needs an absolute path, e.g. saife-caps check C:\work\a.txt write"
         }
     }
+    "host" {
+        if (-not $Path) {
+            Fail "'host' needs a name, e.g. saife-caps host crates.io"
+        }
+    }
     default {
-        Fail "unknown action '$Action' (use: card, or check <path> [read|write|exec])"
+        Fail "unknown action '$Action' (use: card, check <path> [mode], or host <name>)"
     }
 }
 
 if ($Action -eq "card") {
     Write-Output (Invoke-Oracle "http://caps.sandbox.invalid/")
     exit 0
+}
+
+if ($Action -eq "host") {
+    $hostName = [uri]::EscapeDataString($Path)
+    $body = Invoke-Oracle "http://caps.sandbox.invalid/check?host=$hostName&mode=connect"
+    Write-Output $body
+    $decision = $null
+    try { $decision = ($body | ConvertFrom-Json).decision } catch { }
+    switch ($decision) {
+        "granted" { exit 0 }
+        "unlisted" { exit 2 }
+        "denied" { exit 3 }
+        default { exit 1 }
+    }
 }
 
 # EscapeDataString turns C:\work\a b into C%3A%5Cwork%5Ca%20b, which is the form the

@@ -119,6 +119,7 @@ fn run_appcontainer_session(req: &SessionRequest<'_>) -> Result<i32> {
         sid,
         cmd.join(" "),
         appcontainer_session_facts()
+            .with_network(net_cfg_resolved)
             .with_exposed_credentials(credential_exposure_facts(exposed)?)
             .with_policy(credential_policy_facts()?),
     );

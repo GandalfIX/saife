@@ -1,10 +1,8 @@
 # Capability oracle — a facade mount that answers "may I?" (Implementation Plan)
 
-> **Status:** S-1 and S-2 are implemented on the working tree (uncommitted at the
-> time of writing: the repo was checked out on another feature branch with its own
-> changes in flight). S-3 - the skill, `ps --json` and the user-guide page - is not
-> started. What landed is recorded in §11, because three decisions changed once the
-> code met the tree.
+> **Status:** S-1, S-2 and S-3 are implemented. §11 records the decisions that
+> changed once the code met the tree - each was a plan line the tree disproved, and
+> they are listed rather than quietly edited away.
 
 **Goal:** any tool running inside a session (an agent, a build shim, a script) can ask
 the supervisor what the policy says about one concrete operation, and gets an answer
@@ -244,3 +242,19 @@ Test evidence at this point: 1045 unit tests green, `clippy --all-targets` clean
 `~\.ssh\id_ed25519`, `unlisted` for a path outside every rule, and
 `path_not_absolute` for `relative\x`, with the guardrail proof reporting
 `probes=1`.
+
+6. **`ps --json` reads the audit root, not a new state file.** The `SESSION_START`
+   leaf already states what a session was given; a second copy on disk would be a
+   second thing to keep true. Two leaf fields were added for it (`net_posture`,
+   `net_allow`), because the leaf recorded the filesystem policy and nothing about
+   egress. A session whose leaf carries no policy (the AppContainer path arms its
+   root before it computes one) reports no `capabilities` key: "not recorded" stays
+   distinguishable from "allowed nothing".
+7. **`running` is gone from `ps --json`.** It was hard-coded `false` and nothing
+   measured liveness; a field that always lies is worse than no field. `session_id`
+   (newest) stays for existing readers, `sessions` carries the new view.
+8. **`--no-capabilities` exists** because the oracle is a surface the workload can
+   query, and an operator who wants no surface at all should not have to trust that
+   it is read-only. It removes the mount and, with it, the listener a blocked
+   session would otherwise bind.
+

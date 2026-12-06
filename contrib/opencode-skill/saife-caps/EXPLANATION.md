@@ -41,7 +41,29 @@ Three answers:
 | `denied` | the deny class | a rule names this path; do not ask for a grant |
 | `unlisted` | `no_grant` | no rule mentions it: default deny |
 
-Malformed questions answer `400` with `path_missing`, `mode_invalid` or `path_not_absolute`.
+Egress takes `host` in place of `path` and always `mode=connect`:
+
+```
+GET http://caps.sandbox.invalid/check?host=crates.io&mode=connect
+{"schema":1,"host":"crates.io","mode":"connect","decision":"granted","reason":"allowed",
+ "note":"name-level only: the proxy also checks the resolved address and refuses a name that lands in a private range"}
+```
+
+| `decision` | `reason` | meaning |
+|---|---|---|
+| `granted` | `allowed` | an allow-list entry covers the name |
+| `denied` | `network_blocked` | the session has no network at all |
+| `denied` | `host_denied` | `network.denyDomain` (or `--deny-domain`) names it |
+| `denied` | `hard_deny` | a name Windows will not let a sandbox dial (metadata endpoints) |
+| `unlisted` | `would_prompt` | no rule; the session would ask the operator |
+| `unlisted` | `no_grant` | no rule, and prompting is off |
+
+`granted` is a name-level answer. The proxy refuses an allow-listed name that resolves
+into a private range, so a connect can still fail; the oracle does not resolve, because
+resolving would be a network operation and a leak.
+
+Malformed questions answer `400` with `path_missing`, `host_missing`, `host_invalid`,
+`mode_invalid` or `path_not_absolute`.
 An operation the mount does not declare (anything but `GET /` and `GET /check`) is refused
 by the proxy with `403 facade_operation_not_declared`, the same token a sidecar mount uses.
 
@@ -80,6 +102,7 @@ The mount lives in the supervisor's proxy, so it needs a listener:
 | `--backend mxc`, any network posture | yes — a blocked session binds a listener that carries the `blocked` posture, so the mount needs no egress grant |
 | `--backend appcontainer`, network allowed | yes |
 | `--backend appcontainer --block-net` | no — this backend registers the loopback exemption only for a non-blocked run, so a listener would bind a port the workload cannot reach |
+| `--no-capabilities` | no — the mount is not published |
 | not inside a session | no — there is no `HTTP_PROXY` |
 
 ## The shim
@@ -90,6 +113,7 @@ credential: the supervisor injects `X-Facade-Token` when it relays the request.
 ```
 saife-caps                          # the card
 saife-caps check C:\work\a.txt write
+saife-caps host crates.io
 ```
 
 | exit | meaning |

@@ -3,7 +3,8 @@
 //!
 //! `saife run` installs this as a local facade mount, so any tool inside the
 //! session can ask two questions: what is this session granted (`GET /`), and
-//! may I read, write or execute this one path (`GET /check?path=…&mode=…`). The
+//! may I read, write or execute this one path, or reach this one host
+//! (`GET /check?path=…&mode=…`, `GET /check?host=…&mode=connect`). The
 //! answer is computed from the resolved inputs BOTH backends enforce - not from
 //! a re-parse of the profile - so a `--allow` flag is reflected and an old
 //! snapshot cannot disagree with the session it describes.
@@ -73,7 +74,7 @@ struct DenyRule {
     class: DenyClass,
 }
 
-/// The three modes an answer covers.
+/// The modes an answer covers: three for a path, one for a host.
 ///
 /// `exec` is separate from `read` because a caller asks about running a binary,
 /// not about reading its bytes, and both grant masks (RWX and RX) carry
@@ -84,6 +85,9 @@ enum Mode {
     Read,
     Write,
     Exec,
+    /// `host` replaces `path`: the question is egress, and the answer comes from
+    /// the network slice instead of the filesystem one.
+    Connect,
 }
 
 impl Mode {
@@ -92,6 +96,7 @@ impl Mode {
             "read" => Some(Mode::Read),
             "write" => Some(Mode::Write),
             "exec" | "execute" => Some(Mode::Exec),
+            "connect" => Some(Mode::Connect),
             _ => None,
         }
     }
@@ -101,6 +106,7 @@ impl Mode {
             Mode::Read => "read",
             Mode::Write => "write",
             Mode::Exec => "exec",
+            Mode::Connect => "connect",
         }
     }
 }
@@ -111,6 +117,7 @@ impl Mode {
 struct NetSummary {
     blocked: bool,
     allow: Vec<String>,
+    deny: Vec<String>,
     prompt: bool,
 }
 
@@ -157,17 +164,7 @@ impl Policy {
             if exposed.iter().any(|label| label.as_str() == deny.label) {
                 continue;
             }
-            // The two `.saife` trees are the supervisor's control plane; the
-            // rest are credential stores. The distinction matters to the reader:
-            // a store cannot be exposed, a control-plane tree is never even
-            // offered (`--expose-credential` refuses it by name).
-            let class = match deny.class {
-                crate::profile::CredentialClass::Secret if deny.label.starts_with("saife") => {
-                    DenyClass::ControlPlane
-                }
-                crate::profile::CredentialClass::Secret => DenyClass::CredentialStore,
-                crate::profile::CredentialClass::ToolCredential => DenyClass::CredentialTool,
-            };
+            let class = class_of(&deny);
             denies.push(DenyRule {
                 path: deny.path,
                 class,
@@ -196,15 +193,18 @@ impl Policy {
             crate::net::NetworkConfig::Blocked => NetSummary {
                 blocked: true,
                 allow: Vec::new(),
+                deny: Vec::new(),
                 prompt: false,
             },
             crate::net::NetworkConfig::Allow {
                 allow_domain,
+                deny_domain,
                 prompt_enabled,
                 ..
             } => NetSummary {
                 blocked: false,
                 allow: allow_domain.clone(),
+                deny: deny_domain.clone(),
                 prompt: *prompt_enabled,
             },
         };
@@ -256,19 +256,27 @@ impl Policy {
 
     fn check(&self, query: &str) -> LocalReply {
         let params = query_params(query);
-        let Some(raw_path) = params
-            .iter()
-            .find(|(key, _)| key == "path")
-            .map(|(_, value)| value.clone())
-        else {
-            return LocalReply::bad_request(error_body("path_missing", None));
+        let param = |name: &str| {
+            params
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
         };
-        let Some(mode) = params
-            .iter()
-            .find(|(key, _)| key == "mode")
-            .and_then(|(_, value)| Mode::parse(value))
-        else {
+        // Mode first: it decides which parameter the question is even about.
+        let Some(mode) = param("mode").and_then(|value| Mode::parse(&value)) else {
             return LocalReply::bad_request(error_body("mode_invalid", None));
+        };
+        if mode == Mode::Connect {
+            let Some(raw_host) = param("host") else {
+                return LocalReply::bad_request(error_body("host_missing", None));
+            };
+            let Some(host) = normalize_host(&raw_host) else {
+                return LocalReply::bad_request(error_body("host_invalid", None));
+            };
+            return LocalReply::ok_json(self.net_verdict(&host));
+        }
+        let Some(raw_path) = param("path") else {
+            return LocalReply::bad_request(error_body("path_missing", None));
         };
         let path = Path::new(&raw_path);
         // An absolute path only: a relative one has no meaning outside the
@@ -303,10 +311,10 @@ impl Policy {
                 .read
                 .iter()
                 .any(|grant| crate::profile::path_covers(grant, path));
-        let granted = match mode {
-            Mode::Write => writable,
-            Mode::Read | Mode::Exec => readable,
-        };
+        // `Connect` never reaches here: `check` answers it from the network
+        // slice before the path is even read. Write is the only mode that a
+        // read-only grant does not cover.
+        let granted = if mode == Mode::Write { writable } else { readable };
         if granted {
             let reason = if writable {
                 "granted_readwrite"
@@ -331,6 +339,65 @@ impl Policy {
             "hint": "not granted by this session: try it once, and report the path rather than working around it",
         })
         .to_string()
+    }
+
+    /// The egress answer, in the same three values as the filesystem one.
+    ///
+    /// The order mirrors the proxy's decision leg: a hard-denied name and a
+    /// blocked posture both answer before any list does, and the deny list is
+    /// consulted before the allow list because there too a deny wins.
+    ///
+    /// What this cannot see is the RESOLVED address: the proxy refuses an
+    /// allow-listed name that lands in a private range (M9), and answering that
+    /// would mean resolving, which is a network operation the oracle must not
+    /// perform. The `granted` answer therefore carries the caveat instead of a
+    /// guess.
+    fn net_verdict(&self, host: &str) -> String {
+        let (decision, reason, note) = if crate::net::matcher::is_hard_denied_host(host) {
+            ("denied", "hard_deny", None)
+        } else if self.net.blocked {
+            ("denied", "network_blocked", None)
+        } else if self
+            .net
+            .deny
+            .iter()
+            .any(|entry| crate::net::matcher::matches(host, entry))
+        {
+            ("denied", "host_denied", None)
+        } else if self
+            .net
+            .allow
+            .iter()
+            .any(|entry| crate::net::matcher::matches(host, entry))
+        {
+            (
+                "granted",
+                "allowed",
+                Some(
+                    "name-level only: the proxy also checks the resolved address and refuses \
+                     a name that lands in a private range",
+                ),
+            )
+        } else if self.net.prompt {
+            (
+                "unlisted",
+                "would_prompt",
+                Some("the session would ask the operator; a headless session denies"),
+            )
+        } else {
+            ("unlisted", "no_grant", None)
+        };
+        let mut body = serde_json::json!({
+            "schema": 1,
+            "host": host,
+            "mode": "connect",
+            "decision": decision,
+            "reason": reason,
+        });
+        if let Some(note) = note {
+            body["note"] = serde_json::Value::String(note.to_string());
+        }
+        body.to_string()
     }
 
     /// The most specific deny that covers `path`.
@@ -367,12 +434,51 @@ impl Policy {
             "network": {
                 "posture": if self.net.blocked { "blocked" } else { "allow_list" },
                 "allow": self.net.allow,
+                "deny": self.net.deny,
                 "prompt": self.net.prompt,
             },
             "limits": { "workload_timeout_secs": self.workload_timeout_secs },
-            "how_to_ask": "GET /check?path=<absolute>&mode=read|write|exec",
+            "how_to_ask": "GET /check?path=<absolute>&mode=read|write|exec, or host=<name>&mode=connect",
         })
         .to_string()
+    }
+}
+
+/// The class one builtin deny belongs to.
+///
+/// The two `.saife` trees are the supervisor's control plane; the rest are
+/// credential stores. The distinction matters to the reader: a store can be
+/// exposed per session, a control-plane tree is never even offered
+/// (`--expose-credential` refuses it by name).
+fn class_of(deny: &crate::profile::CredentialDeny) -> DenyClass {
+    match deny.class {
+        crate::profile::CredentialClass::Secret if deny.label.starts_with("saife") => {
+            DenyClass::ControlPlane
+        }
+        crate::profile::CredentialClass::Secret => DenyClass::CredentialStore,
+        crate::profile::CredentialClass::ToolCredential => DenyClass::CredentialTool,
+    }
+}
+
+/// The class a deny path belongs to, for a host-side reader (`saife ps`).
+///
+/// Only the class is exported. A caller holding a path already knows it; what
+/// must never be exported is the deny LIST, which is what an agent's transcript
+/// would carry out of the machine.
+pub fn deny_class_token(path: &Path) -> &'static str {
+    let matches = |deny: &crate::profile::CredentialDeny| {
+        // Equality, not containment: `path_covers` answers "is this inside
+        // that", and both directions must hold for the two spellings to name
+        // the same object.
+        crate::profile::path_covers(&deny.path, path)
+            && crate::profile::path_covers(path, &deny.path)
+    };
+    match crate::profile::credential_denies()
+        .iter()
+        .find(|deny| matches(deny))
+    {
+        Some(deny) => class_of(deny).token(),
+        None => DenyClass::PolicyDeny.token(),
     }
 }
 
@@ -384,6 +490,30 @@ impl LocalFacade for Handle {
     fn handle(&self, method: &str, origin_form: &str) -> LocalReply {
         self.0.answer(method, origin_form)
     }
+}
+
+/// A host as the answer echoes it: lower case, no trailing dot, no port.
+///
+/// A numeric `:port` suffix is dropped rather than refused - a caller that writes
+/// `example.com:443` is asking about the host, and no allow-list entry carries a
+/// port. Anything else with an authority separator in it is not a host this
+/// endpoint can answer about, and guessing would be worse than a refusal. An
+/// IPv6 literal is refused for the same reason: it needs brackets, and the query
+/// grammar here does not carry them.
+fn normalize_host(raw: &str) -> Option<String> {
+    let host = raw.trim();
+    if host.is_empty() || host.contains(['/', '\\', ' ', '@']) {
+        return None;
+    }
+    let host = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return None,
+        None => host,
+    };
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
 }
 
 fn undeclared() -> serde_json::Value {
@@ -473,6 +603,7 @@ mod tests {
             net: NetSummary {
                 blocked: true,
                 allow: Vec::new(),
+                deny: Vec::new(),
                 prompt: false,
             },
             workload_timeout_secs: 1800,
@@ -597,14 +728,11 @@ mod tests {
         assert_eq!(card["network"]["allow"].as_array().unwrap().len(), 0);
 
         let mut allow = policy(&[], &[], &[]);
-        allow.net = NetSummary {
-            blocked: false,
-            allow: vec!["*.crates.io".to_string()],
-            prompt: true,
-        };
+        allow.net = net(&["*.crates.io"], &["static.crates.io"], true);
         let card: serde_json::Value = serde_json::from_str(&allow.answer("GET", "/").body).unwrap();
         assert_eq!(card["network"]["posture"], "allow_list");
         assert_eq!(card["network"]["allow"][0], "*.crates.io");
+        assert_eq!(card["network"]["deny"][0], "static.crates.io");
         assert_eq!(card["network"]["prompt"], true);
     }
 
@@ -707,5 +835,97 @@ mod tests {
             !rules.contains(&&cargo),
             "an exposed credential is a grant, not a deny"
         );
+    }
+
+    fn net(allow: &[&str], deny: &[&str], prompt: bool) -> NetSummary {
+        NetSummary {
+            blocked: false,
+            allow: allow.iter().map(|s| s.to_string()).collect(),
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+            prompt,
+        }
+    }
+
+    fn host_verdict(policy: &Policy, host: &str) -> serde_json::Value {
+        let reply = policy.check(&format!("host={host}&mode=connect"));
+        assert_eq!(reply.status, "200 OK", "body: {}", reply.body);
+        serde_json::from_str(&reply.body).expect("a verdict is JSON")
+    }
+
+    #[test]
+    fn a_blocked_session_denies_every_host() {
+        let p = policy(&[], &[], &[]);
+        let v = host_verdict(&p, "crates.io");
+        assert_eq!(v["decision"], "denied");
+        assert_eq!(v["reason"], "network_blocked");
+    }
+
+    #[test]
+    fn a_denied_host_stays_denied_when_an_allow_entry_matches_it() {
+        let mut p = policy(&[], &[], &[]);
+        p.net = net(&["*.crates.io"], &["static.crates.io"], true);
+        let denied = host_verdict(&p, "static.crates.io");
+        assert_eq!(denied["decision"], "denied", "{denied}");
+        assert_eq!(denied["reason"], "host_denied");
+    }
+
+    #[test]
+    fn a_wildcard_allow_entry_covers_the_apex_and_its_subdomains_only() {
+        let mut p = policy(&[], &[], &[]);
+        p.net = net(&["*.crates.io"], &[], true);
+        assert_eq!(host_verdict(&p, "crates.io")["decision"], "granted");
+        assert_eq!(host_verdict(&p, "index.crates.io")["decision"], "granted");
+        // A suffix does not cross a dot: the classic allowlist confusion.
+        assert_eq!(
+            host_verdict(&p, "crates.io.evil.example")["decision"],
+            "unlisted"
+        );
+    }
+
+    #[test]
+    fn an_unlisted_host_says_whether_the_session_would_prompt() {
+        let mut prompting = policy(&[], &[], &[]);
+        prompting.net = net(&[], &[], true);
+        let v = host_verdict(&prompting, "example.com");
+        assert_eq!(v["decision"], "unlisted");
+        assert_eq!(v["reason"], "would_prompt");
+
+        let mut headless = policy(&[], &[], &[]);
+        headless.net = net(&[], &[], false);
+        let v = host_verdict(&headless, "example.com");
+        assert_eq!(v["decision"], "unlisted");
+        assert_eq!(v["reason"], "no_grant");
+    }
+
+    #[test]
+    fn a_hard_denied_name_is_denied_even_when_it_is_allow_listed() {
+        let mut p = policy(&[], &[], &[]);
+        p.net = net(&["metadata.google.internal"], &[], true);
+        let v = host_verdict(&p, "metadata.google.internal");
+        assert_eq!(v["decision"], "denied", "{v}");
+        assert_eq!(v["reason"], "hard_deny");
+    }
+
+    #[test]
+    fn a_host_asked_with_a_port_is_answered_about_the_host() {
+        let mut p = policy(&[], &[], &[]);
+        p.net = net(&["*.crates.io"], &[], true);
+        let v = host_verdict(&p, "API.Crates.IO:443");
+        assert_eq!(v["decision"], "granted", "{v}");
+        assert_eq!(v["host"], "api.crates.io", "the answer echoes the host only");
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_host_is_a_400_and_a_missing_one_names_itself() {
+        let p = policy(&[], &[], &[]);
+        let missing = p.check("mode=connect");
+        assert_eq!(missing.status, "400 Bad Request");
+        assert!(missing.body.contains("host_missing"), "{}", missing.body);
+
+        for bad in ["http://example.com/x", "user@example.com", "a b"] {
+            let reply = p.check(&format!("host={bad}&mode=connect"));
+            assert_eq!(reply.status, "400 Bad Request", "{bad}: {}", reply.body);
+            assert!(reply.body.contains("host_invalid"), "{bad}: {}", reply.body);
+        }
     }
 }
