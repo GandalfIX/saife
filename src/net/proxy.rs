@@ -3393,6 +3393,8 @@ enum FacadeAction {
     OperationNotDeclared,
     /// Relay this request to the sidecar behind the mount.
     Relay { mount: String, target: FacadeTarget },
+    /// Answer this request in the supervisor process: no sidecar, no port.
+    Local { target: crate::plugin::LocalMount },
 }
 
 /// The facade routing decision, as one pure function so its table is testable
@@ -3413,7 +3415,7 @@ fn facade_action(
     let Some(label) = crate::plugin::facade_mount(host) else {
         return FacadeAction::NotFacade;
     };
-    let Some(target) = facade.lookup(&label.to_ascii_lowercase()) else {
+    let Some(route) = facade.route(&label.to_ascii_lowercase()) else {
         return FacadeAction::UnknownMount;
     };
     // Any method is relayable *if the manifest declares it*: the declaration is the
@@ -3426,16 +3428,19 @@ fn facade_action(
     // The path the sidecar will receive, with the query stripped: a manifest
     // declares paths, not queries.
     let path = origin_form.split('?').next().unwrap_or(origin_form);
-    let declared = target
-        .operations
+    let declared = route
+        .operations()
         .iter()
         .any(|op| op.method.eq_ignore_ascii_case(method) && op.path == path);
     if !declared {
         return FacadeAction::OperationNotDeclared;
     }
-    FacadeAction::Relay {
-        mount: target.mount.clone(),
-        target,
+    match route {
+        crate::plugin::FacadeRoute::Relay(target) => FacadeAction::Relay {
+            mount: target.mount.clone(),
+            target,
+        },
+        crate::plugin::FacadeRoute::Local(target) => FacadeAction::Local { target },
     }
 }
 
@@ -3805,6 +3810,36 @@ async fn handle_forward(
                 fwd.origin_form.as_str(),
             )
             .await?;
+            return Ok(());
+        }
+        FacadeAction::Local { target } => {
+            // A local mount answers from the supervisor's own memory: no sidecar
+            // to frame a request for, no dial, and no audit leaf per request
+            // (a check spends no capability and is the one endpoint an agent may
+            // call in a loop; a leaf per call would flood a chain whose value is
+            // that every entry matters).
+            if content_length(head).unwrap_or(0) > MAX_FACADE_BODY {
+                write_response(
+                    &mut sock,
+                    "413 Payload Too Large",
+                    "Content-Type: text/plain\r\nConnection: close\r\n",
+                    "facade_body_too_large\n",
+                )
+                .await;
+                return Ok(());
+            }
+            let reply = target.handle(method, fwd.origin_form.as_str());
+            // Drain a declared body before answering: closing a socket that still
+            // holds unread inbound data makes Windows send a RST, and the RST can
+            // destroy the tail of THIS response before the client reads it.
+            let _ = read_body(&mut sock, head, leftover).await;
+            write_response(
+                &mut sock,
+                reply.status,
+                "Content-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n",
+                &reply.body,
+            )
+            .await;
             return Ok(());
         }
     }

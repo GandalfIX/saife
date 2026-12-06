@@ -148,14 +148,30 @@ fn run_appcontainer_session(req: &SessionRequest<'_>) -> Result<i32> {
     // the handle MUST outlive `sandbox::spawn` below, so the proxy stays up while
     // the child runs. Extracted in P3.0 so the MXC path starts the *same* listener
     // with the same policy instead of a second implementation of it.
-    // An EMPTY registry on this path: plugins are refused above, and an empty
-    // registry is a fully-closed facade (`404` for any `*.sandbox.invalid`).
+    // Plugins are refused above, so the only mount this registry ever carries is
+    // the capability oracle. Without it the registry stays fully closed anyway:
+    // an unknown `*.sandbox.invalid` host is `404` whatever the session asks.
+    let facade = std::sync::Arc::new(plugin::FacadeRegistry::new());
+    // Only a session that HAS a listener can serve the mount, and this backend
+    // registers the loopback exemption only for a non-blocked run: under
+    // `--block-net` the proxy would bind a port the AppContainer cannot reach.
+    // The mount is therefore absent there, by construction rather than by
+    // forgetfulness (`--backend mxc` serves it in every posture).
+    if let Some(policy) = req.caps.as_ref().filter(|_| !net_cfg.is_blocked()) {
+        // A duplicate mount is impossible here (nothing else registers on this
+        // backend), so this error would mean the code is wrong, not the profile:
+        // refuse by name rather than run a session whose surface is unclear.
+        if let Err(e) = crate::caps::Policy::install(&facade, std::sync::Arc::clone(policy)) {
+            eprintln!("[saife] refused: the capability mount could not be published: {e:#}");
+            return Ok(2);
+        }
+    }
     let proxy = start_session_proxy(
         &net_cfg,
         limits.prompt_timeout_secs,
         sid,
         audit_writer.clone(),
-        std::sync::Arc::new(plugin::FacadeRegistry::new()),
+        facade,
         // Unchanged: this backend refuses `--plugin` and `--runner` by name
         // above, so it never has a mount that would need a listener.
         false,

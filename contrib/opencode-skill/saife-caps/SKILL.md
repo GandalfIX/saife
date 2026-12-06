@@ -1,0 +1,75 @@
+---
+name: saife-caps
+description: "Use before you assume a path is writable or readable inside a saife session. Asks the supervisor what the policy says, and returns granted, denied or unlisted."
+---
+
+# Asking the sandbox what you may do
+
+Inside a saife session you cannot see the policy. Do not guess it, and do not open a
+path to find out. Ask the supervisor: it answers from the rules it applied to your
+session, and it answers in one request.
+
+```powershell
+saife-caps card                                   # what this session was given
+saife-caps check C:\work\repo\src\main.rs write   # one path, one mode
+```
+
+Answer for one path:
+
+```json
+{"schema":1,"path":"C:\\work\\repo\\src\\main.rs","mode":"write",
+ "decision":"granted","reason":"granted_readwrite"}
+```
+
+## The three answers
+
+| `decision` | what it means | what you do |
+|---|---|---|
+| `granted` | a rule allows this mode here | proceed |
+| `denied` | a rule **names** this path, and the class says why | stop. Report the class. Never look for a way around it |
+| `unlisted` | no rule mentions it | try it once. If it fails, report the path and stop |
+
+`denied` and `unlisted` are not the same thing. `denied` is a security boundary: an
+exposure has to be decided by the operator, before the session starts. `unlisted` is
+the default no, which the operating system may still allow for its own system
+directories. That is why a read there can work without a grant.
+
+Exit codes, if you would rather branch than parse:
+
+| code | meaning |
+|---|---|
+| 0 | `granted` |
+| 2 | `unlisted` |
+| 3 | `denied` |
+| 1 | the request failed (no proxy, no mount, bad arguments) |
+
+## Rules
+
+1. Ask before a write you are not sure about. Ask once per distinct path, not per
+   operation in a loop.
+2. On `denied`, stop. Do not copy the file somewhere else, do not rename it, do not ask
+   the human to run a command on the host. Report the class — `credential_store`,
+   `credential_tool`, `control_plane` or `policy_deny` — and continue with the rest of
+   the task. `credential_store` and `control_plane` can never be opened; the operator
+   has to change the machine, not the session.
+3. On `unlisted`, try once. A failure is the expected default, not a sandbox fault.
+4. **The operating system wins.** If the answer is `granted` and the write still fails,
+   the file system is the truth: read the error, do not retry blindly.
+5. Do not paste the card into your plan or your notes. It is a map of this session, and
+   it is not interesting to anyone reading your output later.
+6. Never treat an answer as permission you did not have. The answer describes the
+   session; it does not grant anything.
+
+## When the command says the mount is missing
+
+`saife-caps` reports `caps.sandbox.invalid` unreachable in two cases:
+
+- you are not inside a saife session (no `HTTP_PROXY`);
+- the session runs `--backend appcontainer` with `--block-net`: that backend has no
+  loopback exemption, so there is no listener to ask.
+
+In both cases behave as if the oracle were absent: try the operation once, and report
+what the operating system said. Do not invent a policy.
+
+Full reference, including what the card contains and what it deliberately leaves out:
+`EXPLANATION.md` next to this file.

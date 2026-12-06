@@ -1,5 +1,6 @@
 mod audit;
 mod backend;
+mod caps;
 mod cli;
 mod net;
 // Plugins/sidecars are a capability of the mxc backend; without the feature the
@@ -1020,6 +1021,35 @@ fn run_inner(
     // disagree about what the operator asked for, and the dispatch is the only
     // arm a feature state decides. `--backend mxc` in a binary without the
     // feature is the router's refusal restated (fail closed, never a fallback).
+    // The capability oracle's view of this session: built HERE, once, from the
+    // same resolved inputs both backends enforce. A mount that resolved its own
+    // copy would describe a policy the session does not apply, and the oracle's
+    // whole value is that its answer matches the sockets and DACLs around it.
+    //
+    // A failure is NOT fatal: the oracle is an aid, never an enforcement input,
+    // so a session whose card cannot be resolved still runs - with the mount
+    // absent and one line saying why. Every other consumer of these inputs
+    // (`effective_denies` in particular) refuses the session on the same error,
+    // so in practice this branch is unreachable.
+    let caps = match caps::Policy::for_session(
+        match backend {
+            cli::Backend::Mxc => "mxc",
+            cli::Backend::AppContainer => "appcontainer",
+        },
+        &sid,
+        &cwd,
+        &fs,
+        exposed,
+        &net_cfg_resolved,
+        limits.workload_timeout_secs,
+    ) {
+        Ok(policy) => Some(std::sync::Arc::new(policy)),
+        Err(e) => {
+            eprintln!("[saife] capabilities_mount_unavailable: {e:#}");
+            None
+        }
+    };
+
     let req = backend::SessionRequest {
         sid: &sid,
         cwd: &cwd,
@@ -1036,6 +1066,7 @@ fn run_inner(
         enable_runner,
         allow_host_loopback,
         allow_lan,
+        caps,
         cmd,
     };
     backend::select(backend)?.run(&req)

@@ -7653,3 +7653,112 @@
             "with no terminator at the cap the read must stop, not wait"
         );
     }
+
+    // ---- local mounts: a capability the supervisor answers itself ----------
+    //
+    // The capability oracle (`caps.sandbox.invalid`) has no sidecar, no port and
+    // no token: the supervisor's own memory holds the answer. What must NOT be
+    // lost with the listener is the declaration check — a local mount whose
+    // operations were not checked would be the one facade route an operator
+    // could not review.
+
+    /// Answers with the request line it was given: the test's job is to prove
+    /// WHICH form reaches the handler and that the route needs no sidecar.
+    struct EchoLocal;
+
+    impl crate::plugin::LocalFacade for EchoLocal {
+        fn handle(&self, method: &str, origin_form: &str) -> crate::plugin::LocalReply {
+            crate::plugin::LocalReply::ok_json(
+                serde_json::json!({ "method": method, "seen": origin_form }).to_string(),
+            )
+        }
+    }
+
+    fn register_local(facade: &crate::plugin::FacadeRegistry, operations: &[(&str, &str)]) {
+        let operations = operations
+            .iter()
+            .map(|(method, path)| crate::plugin::Operation {
+                method: (*method).to_string(),
+                path: (*path).to_string(),
+            })
+            .collect();
+        facade
+            .insert_local(crate::plugin::LocalMount::new(
+                "caps",
+                operations,
+                Arc::new(EchoLocal),
+            ))
+            .expect("register the local mount");
+    }
+
+    #[test]
+    fn a_local_mount_answers_its_declared_operation_with_the_full_origin_form() {
+        let (dialog, calls) = recording_dialog(Ok(allow_once()));
+        let t = t36_setup("local-mount", &[], &[], dialog);
+        register_local(&t.handle.ctx.facade, &[("GET", "/check")]);
+
+        let resp = exchange(
+            t.port,
+            &format!(
+                "GET http://caps.sandbox.invalid/check?path=C%3A%5Cwork&mode=read HTTP/1.1\r\n{}\r\n",
+                auth_header()
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+        assert!(
+            resp.contains("Content-Type: application/json"),
+            "a local answer is JSON, never a sidecar's head: {resp}"
+        );
+        assert!(
+            resp.contains("/check?path=C%3A%5Cwork&mode=read"),
+            "the handler must see the query the declaration stripped: {resp}"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a facade request is never an egress consultation"
+        );
+        assert!(
+            connect_events(&t.sid).is_empty(),
+            "no origin was dialed for a local answer"
+        );
+    }
+
+    #[test]
+    fn a_local_mount_refuses_an_undeclared_path_before_the_handler_runs() {
+        let (dialog, _calls) = recording_dialog(Ok(allow_once()));
+        let t = t36_setup("local-undeclared", &[], &[], dialog);
+        register_local(&t.handle.ctx.facade, &[("GET", "/check")]);
+
+        let resp = exchange(
+            t.port,
+            &format!(
+                "GET http://caps.sandbox.invalid/admin HTTP/1.1\r\n{}\r\n",
+                auth_header()
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "got: {resp}");
+        assert!(
+            resp.contains("facade_operation_not_declared"),
+            "the same token as a sidecar mount: {resp}"
+        );
+    }
+
+    #[test]
+    fn a_blocked_session_still_answers_a_local_mount() {
+        let (dialog, _calls) = recording_dialog(Ok(deny_once_result()));
+        let t = t36_setup_blocked("local-blocked", dialog);
+        register_local(&t.handle.ctx.facade, &[("GET", "/")]);
+
+        let resp = exchange(
+            t.port,
+            &format!(
+                "GET http://caps.sandbox.invalid/ HTTP/1.1\r\n{}\r\n",
+                auth_header()
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+        assert!(
+            resp.contains("\"seen\":\"/\""),
+            "the card arrives in a session that cannot reach any origin: {resp}"
+        );
+    }
