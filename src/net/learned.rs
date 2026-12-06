@@ -147,13 +147,13 @@ impl LearnedStore {
         // is the apex or any subdomain of the entry's host. The entry host
         // may carry a leading `*.` (the wildcard form used at the prompt,
         // matching the `matcher::matches` convention); strip it to recover
-        // the bare suffix, then require `h == suffix` (apex) or `h` ends with
-        // `.suffix` (subdomain). The leading-dot boundary prevents suffix
-        // crossing dots (`npmjs.org.evil.io` does not match `npmjs.org`).
+        // the bare suffix. The rule itself lives in `matcher::matches_suffix`
+        // so this store, the allow/deny matcher and the session memory cannot
+        // drift into three spellings of it.
         for (entry_host, scope) in map {
             if scope == "suffix" {
                 let suffix = entry_host.strip_prefix("*.").unwrap_or(entry_host);
-                if h == suffix || h.ends_with(&format!(".{suffix}")) {
+                if super::matcher::matches_suffix(h, suffix) {
                     return Some(scope.clone());
                 }
             }

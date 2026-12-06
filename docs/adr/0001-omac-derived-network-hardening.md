@@ -114,6 +114,21 @@ Adopt five omac-derived patterns plus a keystone fix (task zero), each scoped to
 > are cleared by `begin_launch`, never reach the learned file, and are exact-host
 > (`*.{suffix}` stays a permanent-only decision). The audit records `scope=session`
 > rather than folding them into `once`.
+>
+> **Amended 2026-12-07 - session answers use the same wildcard rule as the
+> permanent ones.** The exact-host restriction above is lifted: the session pair
+> gained `*.{suffix}` twins, so the dialog carries four session buttons
+> (`Allow`/`Deny for this session` for `this host` and for `*.{suffix}`) and the
+> audit records `scope=session` for the host rule and `scope=session_suffix` for
+> the suffix rule. A session answer is keyed the way a learned rule is keyed
+> (normalized host, or `*.{suffix}`) and resolved by the one suffix rule —
+> `matcher::matches_suffix`, shared with the learned store and the allow/deny
+> matcher. Resolution order matches the permanent store: deny before allow across
+> the memory, exact host before suffix within one disposition, longest matching
+> suffix wins. Session answers still live in the coordinator, are cleared by
+> `begin_launch`, and never reach the learned file. The reason for the four
+> buttons is the one that justified the first two: a run that touches ten
+> subdomains of one domain should not need ten clicks or a permanent rule.
 
 **Suffix computation:** host with leftmost label removed when ≥3 labels, else the host itself. IP literals are never suffix-generalized. **[G-43]**
 

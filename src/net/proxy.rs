@@ -48,7 +48,7 @@ use crate::net::learned::{LearnedDecision, LearnedStore};
 use crate::net::matcher::{self, DenyReason, Verdict};
 use crate::net::prompt::{
     OverloadCause, PromptConfig, PromptCoordinator, PromptOutcome, PromptPolicy, PromptResult,
-    UnavailableCause, is_loopback_host,
+    UnavailableCause, is_loopback_host, is_session_scope,
 };
 use crate::net::token::RunToken;
 use crate::net::upstream::{UpstreamDialer, UpstreamError};
@@ -1479,36 +1479,33 @@ struct OutcomeAudit {
     wants_persist: bool,
 }
 
+/// The D-5 audit `scope` value for one dialog decision.
+///
+/// A persisted decision carries its rule scope (`host`/`suffix`). A session answer
+/// carries its own (`session`/`session_suffix`): not persisted, but not a one-off
+/// either — the audit has to tell a standing answer from a single click, or a
+/// reader cannot explain why a host (or a whole suffix) stopped prompting. Only
+/// `once` is left, and it is the one that covers this request alone.
+fn audit_scope(persist: bool, scope: &str) -> Option<String> {
+    Some(if persist || is_session_scope(scope) {
+        scope.to_string()
+    } else {
+        "once".to_string()
+    })
+}
+
 fn outcome_audit(outcome: &PromptOutcome) -> OutcomeAudit {
     match outcome {
         PromptOutcome::Decided(PromptResult::Allow { persist, scope, .. }) => OutcomeAudit {
             allowed: true,
             source: "prompt",
-            scope: Some(if *persist {
-                scope.clone()
-            } else if scope == "session" {
-                // Not persisted, but not a one-off either: the audit has to tell a
-                // standing session answer from a single click, or a reader cannot
-                // explain why a host stopped prompting.
-                "session".to_string()
-            } else {
-                "once".to_string()
-            }),
+            scope: audit_scope(*persist, scope),
             wants_persist: *persist,
         },
         PromptOutcome::Decided(PromptResult::Deny { persist, scope, .. }) => OutcomeAudit {
             allowed: false,
             source: "prompt",
-            scope: Some(if *persist {
-                scope.clone()
-            } else if scope == "session" {
-                // Not persisted, but not a one-off either: the audit has to tell a
-                // standing session answer from a single click, or a reader cannot
-                // explain why a host stopped prompting.
-                "session".to_string()
-            } else {
-                "once".to_string()
-            }),
+            scope: audit_scope(*persist, scope),
             wants_persist: *persist,
         },
         PromptOutcome::Decided(PromptResult::NeedsIntent) => OutcomeAudit {

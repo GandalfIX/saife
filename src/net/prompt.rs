@@ -5,21 +5,24 @@
 //! Win7+) fired from the proxy path, plus a fire-and-forget toast as the
 //! secondary alert ([G-2, G-3]).
 //!
-//! # Seven custom buttons
+//! # Eleven custom buttons
 //!
 //! The ADR's six DECISION buttons ([G-3, G-43]): `Allow once`,
 //! `Allow permanently (this host)`, `Allow permanently (*.{suffix})`,
 //! `Deny once` (DEFAULT), `Deny permanently (this host)`,
 //! `Deny permanently (*.{suffix})` — the suffix hint appears in the button
-//! label itself. Derivation for the seventh (`Explain more`): the ADR pins
-//! six buttons, but D-4/G-26 (explain-more one-shot flag) and Task 3.4's
-//! `IntentRegistry` need a way for the user to ask the agent for intent,
-//! and Task 3.6 branches on [`PromptResult::NeedsIntent`] (403 +
-//! `X-Sandbox-Intent-Hint`). omac's dialog carries an ELEVENTH option
-//! `"Explain more"` → token `needs_intent` → `PromptResult{NeedsIntent:
-//! true}` → `recordExplainMore(host)`. We adopt that option; omac's
-//! session-scoped options are deliberately NOT ported (the ADR dropped
-//! them). Dialog cancel / X / Esc maps to `Deny once` ([G-3, G-43]).
+//! label itself. Four session-scoped buttons — `Allow`/`Deny` `for this
+//! session`, once for `this host` and once for `*.{suffix}` — are the middle
+//! ground between "ask again on the next connection" and "write a rule that
+//! outlives the run": the coordinator remembers them for the launch (see
+//! [`PromptCoordinator`]) and they never reach the learned file. Derivation
+//! for the eleventh (`Explain more`): the ADR pins six decision buttons, but
+//! D-4/G-26 (explain-more one-shot flag) and Task 3.4's `IntentRegistry` need
+//! a way for the user to ask the agent for intent, and Task 3.6 branches on
+//! [`PromptResult::NeedsIntent`] (403 + `X-Sandbox-Intent-Hint`). omac's dialog
+//! carries the same `"Explain more"` option → token `needs_intent` →
+//! `PromptResult{NeedsIntent: true}` → `recordExplainMore(host)`; we adopt it.
+//! Dialog cancel / X / Esc maps to `Deny once` ([G-3, G-43]).
 //!
 //! # Dialog content, focus, toast
 //!
@@ -170,8 +173,11 @@
 //!   not loopback.
 //! - `Decided(Allow { persist: true, scope, suffix })` →
 //!   `learned.record(host, scope, allow=true)`; `Decided(Deny { persist:
-//!   true, .. })` → same with `allow=false`. Non-persisting decisions
-//!   are applied to the single request only.
+//!   true, .. })` → same with `allow=false`. Non-persisting decisions are
+//!   applied to the single request only — except the session scopes
+//!   (`session`/`session_suffix`), which the coordinator itself remembers for
+//!   the rest of the launch and which must never be written to the learned
+//!   file.
 //! - `Decided(NeedsIntent)` → 403 + `X-Sandbox-Intent-Hint` header +
 //!   `intent.mark_explain_more(host)`; audit source `prompt`.
 //! - `Overloaded` → 403, audit source `prompt_overload`.
@@ -346,6 +352,8 @@ const ID_DENY_PERM_HOST: i32 = 105;
 const ID_DENY_PERM_SUFFIX: i32 = 106;
 const ID_ALLOW_SESSION: i32 = 108;
 const ID_DENY_SESSION: i32 = 109;
+const ID_ALLOW_SESSION_SUFFIX: i32 = 110;
+const ID_DENY_SESSION_SUFFIX: i32 = 111;
 const ID_EXPLAIN_MORE: i32 = 107;
 /// `winuser.h` IDCANCEL, kept as a plain literal: windows-rs types the constant as
 /// `MESSAGEBOX_RESULT`, while `TaskDialogIndirect` reports a plain button id. With
@@ -387,19 +395,40 @@ impl Default for PromptConfig {
     }
 }
 
+/// Rule-scope string for a launch-scoped answer that covers one host.
+pub const SESSION_SCOPE: &str = "session";
+/// Rule-scope string for a launch-scoped answer that covers `*.{suffix}`.
+///
+/// A distinct value rather than a `suffix` scope with `persist: false`: the audit
+/// has to name the rule that answered a request, and "the user allowed this whole
+/// suffix for this session" is a different fact from "the user allowed this one
+/// host for this session". Folding them would repeat the mistake the
+/// `session`/`once` split exists to avoid.
+pub const SESSION_SUFFIX_SCOPE: &str = "session_suffix";
+
+/// Is `scope` a session scope — a launch-scoped answer that must never reach the
+/// learned file? The proxy's audit mapping needs this to keep the session scopes
+/// out of the `once` bucket.
+pub fn is_session_scope(scope: &str) -> bool {
+    scope == SESSION_SCOPE || scope == SESSION_SUFFIX_SCOPE
+}
+
 /// One user decision from the dialog ([G-3, G-43]).
 ///
-/// `scope` is `"host"` or `"suffix"` — the same strings the learned
-/// store (`LearnedEntry::scope`) and the D-5 audit `scope` field use.
-/// `suffix` is `Some` exactly for suffix-scoped decisions and carries
-/// the suffix hint shown in the clicked button's label.
+/// `scope` is `"host"` or `"suffix"` for the permanent scopes — the same
+/// strings the learned store (`LearnedEntry::scope`) and the D-5 audit `scope`
+/// field use — or [`SESSION_SCOPE`] / [`SESSION_SUFFIX_SCOPE`] for an answer
+/// that lasts only for this launch. `suffix` is `Some` exactly for suffix-scoped
+/// decisions (`suffix`, `session_suffix`) and carries the suffix hint shown in
+/// the clicked button's label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptResult {
     /// Allow the request.
     Allow {
-        /// Record the decision in the learned file (3.6 wiring).
+        /// Record the decision in the learned file (3.6 wiring). Never true for
+        /// a session scope.
         persist: bool,
-        /// `"host"` or `"suffix"`.
+        /// `"host"`, `"suffix"`, `"session"` or `"session_suffix"`.
         scope: String,
         /// The `*.{suffix}` covered by a suffix-scoped decision.
         suffix: Option<String>,
@@ -644,6 +673,7 @@ fn button_id_to_result(id: i32, suffix_hint: &str) -> PromptResult {
             suffix: None,
         },
         ID_ALLOW_SESSION => session_result(true),
+        ID_ALLOW_SESSION_SUFFIX => session_suffix_result(true, suffix_hint),
         ID_ALLOW_PERM_HOST => PromptResult::Allow {
             persist: true,
             scope: "host".into(),
@@ -656,6 +686,7 @@ fn button_id_to_result(id: i32, suffix_hint: &str) -> PromptResult {
         },
         ID_DENY_ONCE => deny_once(),
         ID_DENY_SESSION => session_result(false),
+        ID_DENY_SESSION_SUFFIX => session_suffix_result(false, suffix_hint),
         ID_DENY_PERM_HOST => PromptResult::Deny {
             persist: true,
             scope: "host".into(),
@@ -749,13 +780,19 @@ fn run_task_dialog(
     let suffix_hint = display_safe(suffix_hint);
     let label_allow_once = HSTRING::from("Allow once");
     // "For this session" is the middle ground the once/permanent pair was missing:
-    // it stops the prompting for this host without writing a rule that outlives the
-    // session. Host-scoped only - there is no session-wide suffix button.
+    // it stops the prompting without writing a rule that outlives the session. It
+    // comes in the same two scopes as the permanent pair — this host and
+    // *.{suffix} — because a run that touches ten subdomains of one domain should
+    // not need two permanent rules or ten clicks.
     let label_allow_session = HSTRING::from("Allow for this session (this host)");
+    let label_allow_session_suffix =
+        HSTRING::from(format!("Allow for this session (*.{suffix_hint})"));
     let label_allow_host = HSTRING::from("Allow permanently (this host)");
     let label_allow_suffix = HSTRING::from(format!("Allow permanently (*.{suffix_hint})"));
     let label_deny_once = HSTRING::from("Deny once");
     let label_deny_session = HSTRING::from("Deny for this session (this host)");
+    let label_deny_session_suffix =
+        HSTRING::from(format!("Deny for this session (*.{suffix_hint})"));
     let label_deny_host = HSTRING::from("Deny permanently (this host)");
     let label_deny_suffix = HSTRING::from(format!("Deny permanently (*.{suffix_hint})"));
     let label_explain_more = HSTRING::from("Explain more");
@@ -768,6 +805,10 @@ fn run_task_dialog(
         TASKDIALOG_BUTTON {
             nButtonID: ID_ALLOW_SESSION,
             pszButtonText: PCWSTR(label_allow_session.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: ID_ALLOW_SESSION_SUFFIX,
+            pszButtonText: PCWSTR(label_allow_session_suffix.as_ptr()),
         },
         TASKDIALOG_BUTTON {
             nButtonID: ID_ALLOW_PERM_HOST,
@@ -784,6 +825,10 @@ fn run_task_dialog(
         TASKDIALOG_BUTTON {
             nButtonID: ID_DENY_SESSION,
             pszButtonText: PCWSTR(label_deny_session.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: ID_DENY_SESSION_SUFFIX,
+            pszButtonText: PCWSTR(label_deny_session_suffix.as_ptr()),
         },
         TASKDIALOG_BUTTON {
             nButtonID: ID_DENY_PERM_HOST,
@@ -809,9 +854,9 @@ fn run_task_dialog(
         // literal without naming the anonymous union types.
         let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
         config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
-        // Command links fit the eight long labels; no TDF_NO_FOCUS → the
+        // Command links fit the eleven long labels; no TDF_NO_FOCUS → the
         // dialog is foreground-activated and grabs input focus ([G-37]);
-        // SIZE_TO_CONTENT fits the nine rows without scrolling;
+        // SIZE_TO_CONTENT fits the rows without scrolling;
         // ALLOW_DIALOG_CANCELLATION gives X/Esc → IDCANCEL ([G-3, G-43]).
         config.dwFlags =
             TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
@@ -1088,6 +1133,74 @@ type Waiters = StdMutex<Vec<oneshot::Sender<PromptOutcome>>>;
 /// cleanup must not depend on the caller's future.
 type WaiterMap = Arc<Mutex<HashMap<String, Arc<Waiters>>>>;
 
+/// One standing answer in the launch-scoped session memory.
+///
+/// The pair `(allow, suffix)` is what makes the four session buttons four rules:
+/// `suffix: None` is "this host", `Some(suffix)` is `*.{suffix}`. The suffix is
+/// kept here — not just implied by the map key — because a later request answered
+/// from this memory replays the decision into the audit, and the audit has to name
+/// the rule the user actually clicked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionAnswer {
+    allow: bool,
+    suffix: Option<String>,
+}
+
+impl SessionAnswer {
+    /// The decision a request answered from this standing answer reports.
+    fn result(&self) -> PromptResult {
+        match (self.allow, &self.suffix) {
+            (true, None) => session_result(true),
+            (false, None) => session_result(false),
+            (true, Some(suffix)) => session_suffix_result(true, suffix),
+            (false, Some(suffix)) => session_suffix_result(false, suffix),
+        }
+    }
+}
+
+/// The standing session answer for `host`, if the user gave one for this launch.
+///
+/// Resolution order is the pipeline's ([G-33], the same order
+/// `LearnedStore::lookup` resolves in): deny before allow across the whole
+/// memory, exact host before suffix within one disposition. Deny-first is what
+/// lets a session denial of a suffix hold against a session allowance of one host
+/// inside it — the user's veto outranks a convenience grant, exactly as it does in
+/// the permanent store.
+///
+/// The longest matching suffix wins, so the rule an audit records for a host that
+/// several session suffixes cover does not depend on `HashMap` iteration order.
+/// Two distinct suffixes of one host are never the same length, so this picks one
+/// rule deterministically.
+fn session_answer(session: &HashMap<String, SessionAnswer>, host: &str) -> Option<SessionAnswer> {
+    let h = crate::net::intent::normalize_host(host);
+    for allow in [false, true] {
+        if let Some(answer) = session.get(&h)
+            && answer.allow == allow
+        {
+            return Some(answer.clone());
+        }
+        let mut best: Option<(&str, &SessionAnswer)> = None;
+        for (key, answer) in session {
+            if answer.allow != allow {
+                continue;
+            }
+            let Some(suffix) = key.strip_prefix("*.") else {
+                continue;
+            };
+            if !super::matcher::matches_suffix(&h, suffix) {
+                continue;
+            }
+            if best.is_none_or(|(current, _)| suffix.len() > current.len()) {
+                best = Some((suffix, answer));
+            }
+        }
+        if let Some((_, answer)) = best {
+            return Some(answer.clone());
+        }
+    }
+    None
+}
+
 /// Coordinating entry point for the proxy pipeline (Task 3.6 wiring):
 /// coalescing ([G-6]), the two capacity pools ([G-28] — [`MAX_CONCURRENT_PROMPTS`]
 /// consultations plus [`MAX_ABANDONED_PROMPTS`] abandoned windows) and the
@@ -1115,12 +1228,17 @@ pub struct PromptCoordinator {
     abandoned: Arc<Semaphore>,
     /// The injected dialog backend (real: [`show_dialog`]; tests: fake).
     dialog: DialogFn,
-    /// Standing answers the user gave "for this session" (host → allow), for the
-    /// rest of the current LAUNCH. Never persisted: the learned file is the
-    /// permanent store, and a session answer must not end up in it. Keyed by the
-    /// normalized hostname only — the session buttons are exact-host, so there is
-    /// no suffix arithmetic here on purpose.
-    session: Arc<StdMutex<HashMap<String, bool>>>,
+    /// Standing answers the user gave "for this session" (normalized key →
+    /// answer), for the rest of the current LAUNCH. Never persisted: the learned
+    /// file is the permanent store, and a session answer must not end up in it.
+    ///
+    /// Keyed like the learned store keys its rules: a normalized hostname for a
+    /// `this host` answer, `*.{suffix}` for a `*.{suffix}` answer. The wildcard
+    /// form keeps the two scopes in separate key spaces, so an answer for
+    /// `example.com` and one for `*.example.com` are two rules and neither
+    /// overwrites the other. Matching is [`session_answer`]'s job, not a plain
+    /// `get`.
+    session: Arc<StdMutex<HashMap<String, SessionAnswer>>>,
     /// Session-scoped memory of consultations that produced no decision
     /// ([`NO_BACKEND_STICKY_AFTER`]). Shared with the supervisor tasks, which are
     /// the only place one dialog's outcome is known exactly once.
@@ -1444,17 +1562,14 @@ impl PromptCoordinator {
         // after the consultation.
         let session_key = key.clone();
 
-        // A "for this session" answer covers every later request to this host: no
-        // window, no consultation slot, no coalescing entry. Exact host only — the
-        // session buttons do not generalize by suffix.
-        if let Some(allow) = self
-            .session
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&key)
-            .copied()
+        // A "for this session" answer covers every later request it matches: no
+        // window, no consultation slot, no coalescing entry. Matching is the same
+        // host/suffix rule the learned store applies — an answer for `*.example.com`
+        // answers `api.example.com` too, and a denial outranks an allowance.
+        if let Some(answer) =
+            session_answer(&self.session.lock().unwrap_or_else(|p| p.into_inner()), host)
         {
-            return (PromptOutcome::Decided(session_result(allow)), None);
+            return (PromptOutcome::Decided(answer.result()), None);
         }
 
         // Election and parking happen atomically under the map lock so a
@@ -1704,19 +1819,36 @@ impl PromptCoordinator {
     }
 }
 
-/// The [`PromptResult`] a remembered session answer stands for.
+/// The [`PromptResult`] a remembered session answer stands for: one host.
 fn session_result(allow: bool) -> PromptResult {
     if allow {
         PromptResult::Allow {
             persist: false,
-            scope: "session".to_string(),
+            scope: SESSION_SCOPE.to_string(),
             suffix: None,
         }
     } else {
         PromptResult::Deny {
             persist: false,
-            scope: "session".to_string(),
+            scope: SESSION_SCOPE.to_string(),
             suffix: None,
+        }
+    }
+}
+
+/// The [`PromptResult`] a remembered session answer stands for: `*.{suffix}`.
+fn session_suffix_result(allow: bool, suffix: &str) -> PromptResult {
+    if allow {
+        PromptResult::Allow {
+            persist: false,
+            scope: SESSION_SUFFIX_SCOPE.to_string(),
+            suffix: Some(suffix.to_string()),
+        }
+    } else {
+        PromptResult::Deny {
+            persist: false,
+            scope: SESSION_SUFFIX_SCOPE.to_string(),
+            suffix: Some(suffix.to_string()),
         }
     }
 }
@@ -1725,24 +1857,70 @@ fn session_result(allow: bool) -> PromptResult {
 /// else - "once", "permanently", "explain more", or no decision at all - leaves
 /// the memory untouched: the permanent decisions belong in the learned file, and
 /// `once` ends with the request.
-fn remember_session(session: &StdMutex<HashMap<String, bool>>, key: &str, outcome: &PromptOutcome) {
+///
+/// The stored key is the rule's own key, not the request's host: `*.{suffix}` for
+/// a suffix-scoped answer, the normalized host otherwise. That is what lets one
+/// click answer a whole domain for the launch, and it is the same key form the
+/// learned store uses, so a session rule and a permanent rule for the same suffix
+/// read the same way.
+fn remember_session(
+    session: &StdMutex<HashMap<String, SessionAnswer>>,
+    key: &str,
+    outcome: &PromptOutcome,
+) {
     let PromptOutcome::Decided(result) = outcome else {
         return;
     };
-    let (persist, scope) = match result {
-        PromptResult::Allow { persist, scope, .. } | PromptResult::Deny { persist, scope, .. } => {
-            (*persist, scope.as_str())
+    let (persist, scope, suffix) = match result {
+        PromptResult::Allow {
+            persist,
+            scope,
+            suffix,
         }
+        | PromptResult::Deny {
+            persist,
+            scope,
+            suffix,
+        } => (*persist, scope.as_str(), suffix),
         PromptResult::NeedsIntent => return,
     };
-    if persist || scope != "session" {
+    if persist {
         return;
     }
     let allow = matches!(result, PromptResult::Allow { .. });
+    let (stored_key, answer) = match scope {
+        SESSION_SCOPE => (
+            key.to_string(),
+            SessionAnswer {
+                allow,
+                suffix: None,
+            },
+        ),
+        SESSION_SUFFIX_SCOPE => {
+            let Some(suffix) = suffix else {
+                // A suffix scope without a suffix is not a rule; drop it rather
+                // than remember a grant that covers nothing.
+                return;
+            };
+            let suffix = crate::net::intent::normalize_host(suffix);
+            if suffix.is_empty() {
+                return;
+            }
+            (
+                format!("*.{suffix}"),
+                SessionAnswer {
+                    allow,
+                    suffix: Some(suffix),
+                },
+            )
+        }
+        // `once` (scope host/suffix, not persisted) ends with this request.
+        _ => return,
+    };
     session
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert(key.to_string(), allow);
+        .insert(stored_key, answer);
 }
 
 /// Apply the `on_unavailable` policy to a non-decision ([G-19, G-46]).
@@ -1963,7 +2141,7 @@ mod tests {
     fn session_allow() -> PromptResult {
         PromptResult::Allow {
             persist: false,
-            scope: "session".to_string(),
+            scope: SESSION_SCOPE.to_string(),
             suffix: None,
         }
     }
@@ -1972,8 +2150,26 @@ mod tests {
     fn session_deny() -> PromptResult {
         PromptResult::Deny {
             persist: false,
-            scope: "session".to_string(),
+            scope: SESSION_SCOPE.to_string(),
             suffix: None,
+        }
+    }
+
+    /// `Allow for this session (*.{suffix})`: suffix-scoped, never persisted.
+    fn session_suffix_allow(suffix: &str) -> PromptResult {
+        PromptResult::Allow {
+            persist: false,
+            scope: SESSION_SUFFIX_SCOPE.to_string(),
+            suffix: Some(suffix.to_string()),
+        }
+    }
+
+    /// `Deny for this session (*.{suffix})`.
+    fn session_suffix_deny(suffix: &str) -> PromptResult {
+        PromptResult::Deny {
+            persist: false,
+            scope: SESSION_SUFFIX_SCOPE.to_string(),
+            suffix: Some(suffix.to_string()),
         }
     }
 
@@ -2105,12 +2301,21 @@ mod tests {
     // ---- button → PromptResult mapping ([G-3, G-43]) --------------------
 
     #[test]
-    fn button_mapping_all_seven_buttons() {
+    fn button_mapping_all_eleven_buttons() {
         let s = "example.com".to_string();
-        // The session buttons: host-scoped, not persisted - that pair of facts is
-        // what keeps the learned file quiet and the prompting quiet for this host.
+        // The session buttons: launch-scoped, not persisted - that pair of facts is
+        // what keeps the learned file quiet and the prompting quiet. They come in
+        // the same two scopes as the permanent pair: this host and *.{suffix}.
         assert_eq!(button_id_to_result(ID_ALLOW_SESSION, &s), session_allow());
         assert_eq!(button_id_to_result(ID_DENY_SESSION, &s), session_deny());
+        assert_eq!(
+            button_id_to_result(ID_ALLOW_SESSION_SUFFIX, &s),
+            session_suffix_allow(&s)
+        );
+        assert_eq!(
+            button_id_to_result(ID_DENY_SESSION_SUFFIX, &s),
+            session_suffix_deny(&s)
+        );
         assert_eq!(
             button_id_to_result(ID_ALLOW_ONCE, &s),
             PromptResult::Allow {
@@ -2340,9 +2545,9 @@ mod tests {
         assert_eq!(handle.calls().len(), 1);
     }
 
-    /// Session memory is per host: deciding about one host says nothing about
-    /// another, and it does not generalize by suffix ("no need to have the suffix
-    /// match" - the session buttons are exact-host only).
+    /// A `this host` session answer covers that host only: a sibling and a
+    /// subdomain both still ask. Only the `*.{suffix}` session buttons generalize,
+    /// and they have a test of their own.
     #[tokio::test]
     async fn session_memory_covers_one_host_and_not_its_siblings() {
         let (handle, dialog) = fake_dialog();
@@ -2373,6 +2578,200 @@ mod tests {
             2,
             "a session decision for api.example.com must not answer cdn.example.com"
         );
+    }
+
+    /// One click on a `*.{suffix}` session button answers the apex and every
+    /// subdomain for the rest of the launch, without a second dialog — and the
+    /// replayed decision still names the suffix rule, which is what the audit
+    /// records.
+    #[tokio::test]
+    async fn a_session_suffix_allow_answers_the_whole_suffix() {
+        let (handle, dialog) = fake_dialog();
+        let coord = Arc::new(PromptCoordinator::with_dialog(dialog));
+        let cfg = cfg(Duration::from_secs(2), PromptPolicy::Deny);
+
+        let first = {
+            let c = Arc::clone(&coord);
+            tokio::spawn(async move { c.prompt("api.example.com", 443, None, cfg).await })
+        };
+        handle.wait_for_calls(1).await;
+        handle.reply("api.example.com", Ok(session_suffix_allow("example.com")));
+        assert_eq!(
+            bounded(first).await.unwrap(),
+            PromptOutcome::Decided(session_suffix_allow("example.com"))
+        );
+
+        // Apex, sibling subdomain and a deeper name: all covered, no dialog.
+        for host in ["example.com", "cdn.example.com", "a.b.example.com"] {
+            let answered = bounded(coord.prompt(host, 8443, None, cfg)).await;
+            assert_eq!(
+                answered,
+                PromptOutcome::Decided(session_suffix_allow("example.com")),
+                "{host} must be answered by the rule the user clicked"
+            );
+        }
+        assert_eq!(
+            handle.calls().len(),
+            1,
+            "the suffix answer must cover every host under it"
+        );
+
+        // Not cross-dot: a host that merely ends with the same labels asks.
+        let outside = {
+            let c = Arc::clone(&coord);
+            tokio::spawn(async move { c.prompt("example.com.evil.io", 443, None, cfg).await })
+        };
+        handle.wait_for_calls(2).await;
+        handle.reply("example.com.evil.io", Ok(allow_once()));
+        assert_eq!(
+            bounded(outside).await.unwrap(),
+            PromptOutcome::Decided(allow_once())
+        );
+        assert_eq!(handle.calls().len(), 2);
+    }
+
+    /// The same for a denial: one `Deny for this session (*.{suffix})` click stops
+    /// the prompting for the whole domain for the launch.
+    #[tokio::test]
+    async fn a_session_suffix_deny_answers_the_whole_suffix() {
+        let (handle, dialog) = fake_dialog();
+        let coord = Arc::new(PromptCoordinator::with_dialog(dialog));
+        let cfg = cfg(Duration::from_secs(2), PromptPolicy::Deny);
+
+        let first = {
+            let c = Arc::clone(&coord);
+            tokio::spawn(async move { c.prompt("api.example.com", 443, None, cfg).await })
+        };
+        handle.wait_for_calls(1).await;
+        handle.reply("api.example.com", Ok(session_suffix_deny("example.com")));
+        assert_eq!(
+            bounded(first).await.unwrap(),
+            PromptOutcome::Decided(session_suffix_deny("example.com"))
+        );
+
+        let second = bounded(coord.prompt("cdn.example.com", 80, None, cfg)).await;
+        assert_eq!(
+            second,
+            PromptOutcome::Decided(session_suffix_deny("example.com"))
+        );
+        assert_eq!(handle.calls().len(), 1);
+    }
+
+    /// The session memory resolves exactly like the learned store: deny before
+    /// allow across the whole memory, exact host before suffix within one
+    /// disposition, and the longest covering suffix wins so the audit does not
+    /// depend on hash order.
+    #[test]
+    fn session_answer_resolution_order() {
+        let map = HashMap::from([
+            (
+                "*.example.com".to_string(),
+                SessionAnswer {
+                    allow: true,
+                    suffix: Some("example.com".into()),
+                },
+            ),
+            (
+                "api.example.com".to_string(),
+                SessionAnswer {
+                    allow: false,
+                    suffix: None,
+                },
+            ),
+            (
+                "*.sub.example.com".to_string(),
+                SessionAnswer {
+                    allow: true,
+                    suffix: Some("sub.example.com".into()),
+                },
+            ),
+        ]);
+        // Exact deny outranks the covering suffix allow.
+        assert_eq!(
+            session_answer(&map, "api.example.com"),
+            Some(SessionAnswer {
+                allow: false,
+                suffix: None
+            })
+        );
+        // Any other host under the suffix takes the suffix rule.
+        assert!(session_answer(&map, "cdn.example.com").is_some_and(|a| a.allow));
+        // Normalization at the same boundary the rest of the pipeline uses.
+        assert!(session_answer(&map, "CDN.Example.COM.").is_some_and(|a| a.allow));
+        // The most specific covering suffix is the rule that answers.
+        assert_eq!(
+            session_answer(&map, "a.sub.example.com").and_then(|a| a.suffix),
+            Some("sub.example.com".to_string())
+        );
+        // Outside the suffix: no answer.
+        assert_eq!(session_answer(&map, "example.org"), None);
+
+        // Deny-first holds even when the allow is the more specific rule - the
+        // user's veto outranks a convenience grant, as in the learned store.
+        let deny_suffix = HashMap::from([
+            (
+                "*.example.com".to_string(),
+                SessionAnswer {
+                    allow: false,
+                    suffix: Some("example.com".into()),
+                },
+            ),
+            (
+                "api.example.com".to_string(),
+                SessionAnswer {
+                    allow: true,
+                    suffix: None,
+                },
+            ),
+        ]);
+        assert_eq!(
+            session_answer(&deny_suffix, "api.example.com").map(|a| a.allow),
+            Some(false)
+        );
+    }
+
+    /// Only session-scoped decisions reach the memory: `once` ends with the
+    /// request, and a permanent decision belongs to the learned file.
+    #[test]
+    fn remember_session_ignores_once_and_permanent_decisions() {
+        let map = StdMutex::new(HashMap::new());
+        remember_session(&map, "api.example.com", &PromptOutcome::Decided(allow_once()));
+        remember_session(
+            &map,
+            "api.example.com",
+            &PromptOutcome::Decided(PromptResult::Allow {
+                persist: true,
+                scope: "suffix".into(),
+                suffix: Some("example.com".into()),
+            }),
+        );
+        remember_session(
+            &map,
+            "api.example.com",
+            &PromptOutcome::Decided(PromptResult::NeedsIntent),
+        );
+        remember_session(&map, "api.example.com", &PromptOutcome::Disabled);
+        assert!(
+            map.lock().unwrap().is_empty(),
+            "only session answers may be remembered"
+        );
+    }
+
+    /// A suffix scope without a suffix is not a rule; remembering it would create a
+    /// key that covers nothing.
+    #[test]
+    fn remember_session_drops_a_suffix_scope_without_a_suffix() {
+        let map = StdMutex::new(HashMap::new());
+        remember_session(
+            &map,
+            "api.example.com",
+            &PromptOutcome::Decided(PromptResult::Allow {
+                persist: false,
+                scope: SESSION_SUFFIX_SCOPE.to_string(),
+                suffix: None,
+            }),
+        );
+        assert!(map.lock().unwrap().is_empty());
     }
 
     /// The memory lives in the LAUNCH, like the backend latch: a new launch of the

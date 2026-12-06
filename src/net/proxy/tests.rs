@@ -1092,6 +1092,32 @@
         assert!(a.wants_persist);
     }
 
+    /// A session answer keeps its own scope in the audit: `session` says "one host
+    /// stopped prompting", `session_suffix` says "a whole domain did". Neither is
+    /// folded into `once`, and neither wants a learned-store write.
+    #[test]
+    fn outcome_audit_session_scopes_keep_their_names() {
+        let host = super::outcome_audit(&PromptOutcome::Decided(PromptResult::Allow {
+            persist: false,
+            scope: crate::net::prompt::SESSION_SCOPE.into(),
+            suffix: None,
+        }));
+        assert!(host.allowed);
+        assert_eq!(host.source, "prompt");
+        assert_eq!(host.scope.as_deref(), Some("session"));
+        assert!(!host.wants_persist);
+
+        let suffix = super::outcome_audit(&PromptOutcome::Decided(PromptResult::Deny {
+            persist: false,
+            scope: crate::net::prompt::SESSION_SUFFIX_SCOPE.into(),
+            suffix: Some("example.com".into()),
+        }));
+        assert!(!suffix.allowed);
+        assert_eq!(suffix.source, "prompt");
+        assert_eq!(suffix.scope.as_deref(), Some("session_suffix"));
+        assert!(!suffix.wants_persist);
+    }
+
     #[test]
     fn outcome_audit_deny_persist_suffix() {
         let a = super::outcome_audit(&PromptOutcome::Decided(PromptResult::Deny {
@@ -1216,6 +1242,15 @@
             persist: true,
             scope: "host".into(),
             suffix: None,
+        }
+    }
+
+    /// `Deny for this session (*.{suffix})`, as the dialog backend returns it.
+    fn session_suffix_deny(suffix: &str) -> PromptResult {
+        PromptResult::Deny {
+            persist: false,
+            scope: crate::net::prompt::SESSION_SUFFIX_SCOPE.into(),
+            suffix: Some(suffix.to_string()),
         }
     }
 
@@ -1845,6 +1880,40 @@
             t.learned.lock().unwrap().entries().is_empty(),
             "no persistence expected"
         );
+    }
+
+    /// A `*.{suffix}` session denial covers the suffix for the rest of the launch:
+    /// the sibling host is refused without a second dialog, the learned file stays
+    /// empty, and both leaves name the rule that answered (`session_suffix`).
+    #[test]
+    fn prompt_session_suffix_deny_covers_the_suffix_without_persisting() {
+        let (dialog, calls) = recording_dialog(Ok(session_suffix_deny("example.com")));
+        let t = t36_setup("prompt-session-suffix", &[], &[], dialog);
+        let resp = exchange(t.port, &connect_req("api.example.com:443"));
+        assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
+        assert_eq!(calls.lock().unwrap().len(), 1, "one dialog expected");
+        let ev = last_connect_event(&t.sid);
+        assert_eq!(ev["source"], "prompt");
+        assert_eq!(ev["scope"], crate::net::prompt::SESSION_SUFFIX_SCOPE);
+        assert_eq!(ev["persisted"], false);
+        assert!(
+            t.learned.lock().unwrap().entries().is_empty(),
+            "a session answer must never reach the learned file"
+        );
+
+        // Same suffix, different host: answered from the session memory.
+        let resp = exchange(t.port, &connect_req("cdn.example.com:443"));
+        assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "a session suffix answer must answer its subdomains without a dialog"
+        );
+        assert_eq!(
+            last_connect_event(&t.sid)["scope"],
+            crate::net::prompt::SESSION_SUFFIX_SCOPE
+        );
+        assert!(t.learned.lock().unwrap().entries().is_empty());
     }
 
     #[test]

@@ -92,20 +92,35 @@ pub enum Verdict {
     Deny(DenyReason),
 }
 
+/// Does the suffix `suffix` cover `host`? True for the apex (`host == suffix`)
+/// and for any subdomain (`foo.suffix`), never across a dot boundary:
+/// `npmjs.org.evil.io` is not covered by `npmjs.org`. Case-insensitive,
+/// trailing dot ignored. [G-55].
+///
+/// This is **the** one implementation of the suffix rule: the allow/deny
+/// matcher ([`matches`]), the learned store and the launch-scoped session
+/// memory all resolve wildcards through it, so the three cannot drift into
+/// three spellings of "is this host under that suffix".
+pub fn matches_suffix(host: &str, suffix: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let s = suffix.trim_end_matches('.').to_ascii_lowercase();
+    // An empty suffix would match every host that ends with a dot; there is no
+    // `*.` rule that means "everything", so it covers nothing.
+    !s.is_empty() && (h == s || h.strip_suffix(&s).is_some_and(|p| p.ends_with('.')))
+}
+
 /// Does `host` (a hostname or literal IP, no port) match an allow-list
 /// `entry`? Implements the wildcard rule from [G-55]: `*.suffix` matches
 /// `suffix` (the apex) and any subdomain (`foo.suffix`), but NOT
 /// `suffix.evil.io` (suffix doesn't cross dots).
 pub fn matches(host: &str, entry: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    let e = entry.trim_end_matches('.').to_ascii_lowercase();
+    let e = entry.trim_end_matches('.');
     if let Some(suffix) = e.strip_prefix("*.") {
-        // [G-55] apex + subdomain, not cross-dot. Allocation-free:
-        // `h == suffix` is the apex; otherwise `h` must end with `.suffix`
-        // (strip `suffix`, the remainder must end with '.').
-        h == suffix || h.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
+        // [G-55] apex + subdomain, not cross-dot (see [`matches_suffix`]).
+        matches_suffix(host, suffix)
     } else {
-        h == e
+        let h = host.trim_end_matches('.').to_ascii_lowercase();
+        h == e.to_ascii_lowercase()
     }
 }
 
@@ -283,6 +298,23 @@ mod tests {
         assert!(matches("anthropic.com", "*.anthropic.com"));
         assert!(matches("api.anthropic.com", "*.anthropic.com"));
         assert!(!matches("anthropic.com.evil.io", "*.anthropic.com"));
+    }
+
+    #[test]
+    fn suffix_rule_shared_with_the_stores() {
+        // `matches_suffix` is what the learned store and the session memory call
+        // directly (they hold the bare suffix, not the `*.` form).
+        assert!(matches_suffix("example.com", "example.com"));
+        assert!(matches_suffix("api.example.com", "example.com"));
+        assert!(matches_suffix("a.b.example.com", "example.com"));
+        assert!(!matches_suffix("example.com.evil.io", "example.com"));
+        assert!(!matches_suffix("notexample.com", "example.com"));
+        // Normalization is the same boundary `matches` uses.
+        assert!(matches_suffix("API.Example.COM.", "Example.com"));
+        // An empty suffix covers nothing - there is no `*.` = "everything" rule.
+        assert!(!matches_suffix("example.com", ""));
+        assert!(!matches_suffix("example.com", "*."));
+        assert!(!matches_suffix("", ""));
     }
 
     #[test]
