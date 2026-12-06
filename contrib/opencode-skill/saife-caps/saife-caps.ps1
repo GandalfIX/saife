@@ -24,8 +24,16 @@ function Fail {
     exit 1
 }
 
+# The session marker is the only reliable proof of containment: `saife run` sets
+# SAIFE_SESSION_SID on both backends to the id the audit chain and `saife ps` use.
+# HTTP_PROXY alone is not proof - a host shell can carry one - and a session with
+# no listener has none at all.
+$sid = $env:SAIFE_SESSION_SID
+if (-not $sid) {
+    Fail "not inside a saife session: SAIFE_SESSION_SID is unset (run this under 'saife run')"
+}
 if (-not $env:HTTP_PROXY) {
-    Fail "no HTTP_PROXY in this session - run inside 'saife run', not on the host"
+    Fail "session $sid publishes no oracle: it has no listener (--no-capabilities, or --backend appcontainer with --block-net)"
 }
 
 function Invoke-Oracle {

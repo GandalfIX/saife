@@ -93,6 +93,20 @@ A boolean would merge them and lose the only sentence an agent can act on.
 - **No enforcement.** The OS verdict wins. If the oracle says `granted` and the write fails,
   the file system is the truth.
 
+## How a client knows it is contained
+
+`SAIFE_SESSION_SID` is the marker, and it is the same value the audit chain and
+`saife ps` use, so a client can quote it in a report. The supervisor sets it on both
+backends: as part of the AppContainer env block, and as the one entry in the mxc
+request's environment allow-list. A nested session overwrites it, so the inner value is
+always the inner session.
+
+    contained  = SAIFE_SESSION_SID is set and non-empty
+    has_oracle = contained and HTTP_PROXY is set
+
+`HTTP_PROXY` on its own proves nothing: a host shell can carry one, and a session with
+`--no-capabilities` has none.
+
 ## Reachability
 
 The mount lives in the supervisor's proxy, so it needs a listener:

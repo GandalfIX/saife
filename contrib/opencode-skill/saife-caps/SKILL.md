@@ -22,6 +22,26 @@ Answer for one path:
  "decision":"granted","reason":"granted_readwrite"}
 ```
 
+## Are you inside a session?
+
+Check `SAIFE_SESSION_SID`. `saife run` sets it on both backends, to the same id the
+audit chain and `saife ps` use, so it is also the handle you quote when you report
+something:
+
+```powershell
+if (-not $env:SAIFE_SESSION_SID) { "not in a saife session" }
+```
+
+`HTTP_PROXY` is not proof of anything: a host shell can carry one, and a session with
+no listener has none. So there are three distinct situations, and only the second is a
+sandbox policy refusal:
+
+| marker | proxy | situation |
+|---|---|---|
+| `SAIFE_SESSION_SID` set | `HTTP_PROXY` set | a session with the oracle - just ask |
+| `SAIFE_SESSION_SID` set | no `HTTP_PROXY` | a session with NO oracle (`--no-capabilities`, or `appcontainer --block-net`): try the operation once |
+| unset | anything | not contained: do not report sandbox limits at all |
+
 ## The three answers
 
 | `decision` | what it means | what you do |
@@ -75,14 +95,16 @@ output: it is a map of one session and it is noise to whoever reads you later.
 
 ## When the command says the mount is missing
 
-`saife-caps` reports `caps.sandbox.invalid` unreachable in two cases:
+The shim separates the two cases by name, because they call for different behaviour:
 
-- you are not inside a saife session (no `HTTP_PROXY`);
-- the session runs `--backend appcontainer` with `--block-net`: that backend has no
-  loopback exemption, so there is no listener to ask.
+| message | meaning | what you do |
+|---|---|---|
+| `not inside a saife session: SAIFE_SESSION_SID is unset` | there is no sandbox around you | do not report sandbox limits at all |
+| `session <sid> publishes no oracle` | you ARE contained; this session has no listener (`--no-capabilities`, or `appcontainer --block-net`) | try the operation once and report what the OS said |
 
-In both cases behave as if the oracle were absent: try the operation once, and report
-what the operating system said. Do not invent a policy.
+The same applies when the mount is reachable but answers `404`: the session exists and
+its oracle is off. Never invent a policy in that case, and never conclude from a missing
+oracle that you are unconstrained.
 
 Full reference, including what the card contains and what it deliberately leaves out:
 `EXPLANATION.md` next to this file.

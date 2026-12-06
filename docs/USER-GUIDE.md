@@ -821,6 +821,10 @@ The answer comes from the policy the session **applied**, not from the profile f
 - it never opens the path, so a path that does not exist answers exactly like one that
   exists and was not granted. It cannot be used to test for existence.
 
+A tool finds out it is contained by reading `SAIFE_SESSION_SID`, which `saife run` sets
+on both backends to the same id the audit chain and `saife ps` use; `HTTP_PROXY` alone is
+not proof, because a host shell can carry one and a session with no listener has none.
+
 Where it exists: `--backend mxc` in every posture (a `--block-net` session binds a
 listener that carries the `blocked` posture, so the mount costs no egress grant), and
 `--backend appcontainer` when the network is not blocked. It is absent under
