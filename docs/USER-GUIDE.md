@@ -385,11 +385,19 @@ learned list` never shows them, and a new launch asks again. They come in the
 same two scopes as the permanent pair: a session answer for `api.example.com`
 says nothing about `cdn.example.com`, while a session answer for `*.example.com`
 covers both. Resolution is the same as the permanent store's: a denial wins over
-an allowance, and within one disposition an exact host wins over a suffix. The
-audit names which rule answered, `scope=session` or `scope=session_suffix`.
+an allowance, within one disposition an exact host wins over a suffix, and the
+most specific (longest) covering suffix answers. The audit names which rule
+answered — `scope=session` or `scope=session_suffix` — and a suffix decision also
+records the wildcard in its `suffix` field.
 
 An IP address gets none of the `*.suffix` buttons: there is no suffix above an
 address, so only the once, this-host and `Explain more` choices appear.
+
+The suffix is the host's last two labels, not the registrable domain: on
+`example.co.uk` the buttons offer `*.co.uk`, just as `foo.github.io` offers
+`*.github.io`. On a shared registry domain that one click covers every site under
+it, so use the this-host choices when the hint names a registry. This build has no
+public-suffix list ([G-43]).
 
 Only the permanent buttons change the learned store, which can be inspected with
 `saife learned list` and pruned with `saife learned revoke <host>`.

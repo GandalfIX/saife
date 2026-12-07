@@ -131,7 +131,12 @@ Adopt five omac-derived patterns plus a keystone fix (task zero), each scoped to
 > subdomains of one domain should not need ten clicks or a permanent rule. An
 > address literal gets none of the four `*.{suffix}` buttons: no suffix sits above
 > an IP, `*.203.0.113.7` could only match the address itself, and `*.2001:db8::1`
-> is not a hostname form.
+> is not a hostname form. The hint is the host's last two labels, not the
+> registrable domain ([G-43] has no public-suffix list), so on a shared registry
+> domain (`example.co.uk` → `*.co.uk`, `foo.github.io` → `*.github.io`) the button
+> covers the registry rather than one site; the permanent form at least appears in
+> `saife learned list`, while a session grant is recorded only by the `suffix`
+> field on its decision leaf.
 
 **Suffix computation:** host with leftmost label removed when ≥3 labels, else the host itself. IP literals are never suffix-generalized. **[G-43]**
 
@@ -204,10 +209,18 @@ Adopt five omac-derived patterns plus a keystone fix (task zero), each scoped to
 
 **Augment existing `CONNECT` event** (do not rename to `net.decision`): **[G-9]**
 - Add `source` enum: `hard-deny` / `learned` / `blocklist` / `allowlist` / `prompt` / `unavailable` / `dns` / `default` / `prompt_overload`.
-- Add `scope` (nullable: `once` / `session` / `host` / `suffix`). `session` was
-  added 2026-10-26 with the session-scoped prompt buttons: it means "this host,
-  for the rest of this launch, not persisted", which `once` cannot express and
-  `persisted=false` alone does not distinguish.
+- Add `scope` (nullable: `once` / `session` / `session_suffix` / `host` / `suffix`).
+  `session` was added 2026-10-26 with the session-scoped prompt buttons: it means
+  "this host, for the rest of this launch, not persisted", which `once` cannot
+  express and `persisted=false` alone does not distinguish. `session_suffix`
+  (2026-12-07) is its wildcard twin: "`*.{suffix}` for the rest of this launch, not
+  persisted". The two stay apart for the same reason `session` is not `once` — a
+  reader has to be able to tell which rule stopped the prompting.
+- Add `suffix` (nullable string): the `*.{suffix}` a suffix-scoped decision covers
+  (`host`/`suffix` and `session`/`session_suffix` alike), `null` for an exact-host
+  or non-prompt leaf. Without it the chain names the KIND of rule that answered but
+  not the rule: a session grant leaves no learned-file entry, so `scope` is the only
+  artefact and `*.example.com` would be unrecoverable afterwards.
 - Add `persisted` (bool).
 - Keep existing `disposition` (`allow` / `deny`) and optional `reason` free-text field.
 - `source` subsumes the free-text `reason` for common cases; `reason` remains for detail (e.g. `source: "dns"`, `reason: "SERVFAIL"`).

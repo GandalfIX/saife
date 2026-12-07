@@ -819,8 +819,9 @@ pub fn show_dialog(
     result
 }
 
-/// Build and show the nine-button task dialog (inner of
-/// [`show_dialog`]).
+/// Build and show the task dialog (inner of
+/// [`show_dialog`]): eleven command links for a hostname, seven for an address
+/// literal, which gets no `*.{suffix}` buttons ([`dialog_button_ids`]).
 fn run_task_dialog(
     host: &str,
     port: u16,
@@ -1937,7 +1938,17 @@ fn remember_session(
             )
         }
         // `once` (scope host/suffix, not persisted) ends with this request.
-        _ => return,
+        //
+        // Anything else that is a session scope would be silently forgotten here -
+        // the omission bucket `is_session_scope` exists to prevent - so a THIRD
+        // session scope fails loudly in tests instead of quietly in a session.
+        _ => {
+            debug_assert!(
+                !is_session_scope(scope),
+                "unhandled session scope {scope}: add its branch to remember_session"
+            );
+            return;
+        }
     };
     session
         .lock()
