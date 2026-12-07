@@ -1,5 +1,6 @@
 mod audit;
 mod backend;
+mod caps;
 mod cli;
 mod net;
 // Plugins/sidecars are a capability of the mxc backend; without the feature the
@@ -83,6 +84,7 @@ fn main() {
             runner,
             allow_host_loopback,
             allow_lan,
+            no_capabilities,
             cmd,
         } => run_cmd(
             backend,
@@ -105,9 +107,10 @@ fn main() {
             runner,
             allow_host_loopback,
             allow_lan,
+            no_capabilities,
             cmd,
         ),
-        Cmd::Ps { json, .. } => ps_cmd(json),
+        Cmd::Ps { all, json } => ps_cmd(all, json),
         Cmd::Audit { action } => audit_cmd(action),
         Cmd::Profile { action } => profile_cmd(action),
         Cmd::Credentials => credentials_cmd(),
@@ -131,8 +134,12 @@ fn main() {
     std::process::exit(rc);
 }
 
-fn ps_cmd(json: bool) -> i32 {
-    // Minimal: list the most recent audit log's sid.
+fn ps_cmd(all: bool, json: bool) -> i32 {
+    // `writeln!` and an ignored result, not `println!`: `ps --all | head` closes
+    // the pipe early, and `println!` panics on the EPIPE that follows, which
+    // turns a listing into a crash.
+    use std::io::Write;
+
     let dir = match std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
         Some(p) => p.join("saife").join("audit"),
         None => {
@@ -152,20 +159,120 @@ fn ps_cmd(json: bool) -> i32 {
         }
     }
     entries.sort_by_key(|e| std::cmp::Reverse(e.0)); // newest first
-    if json {
-        if let Some((_, sid)) = entries.first() {
-            println!(r#"{{"session_id":"{sid}","running":false}}"#);
-        } else {
-            println!(r#"{{"session_id":null,"running":false}}"#);
-        }
+    let shown: Vec<&(std::time::SystemTime, String)> = if all {
+        entries.iter().collect()
     } else {
-        if let Some((_, sid)) = entries.first() {
-            println!("{sid}");
-        } else {
-            println!("(no sessions)");
+        entries.iter().take(1).collect()
+    };
+
+    if json {
+        let sessions: Vec<serde_json::Value> = shown
+            .iter()
+            .map(|(_, sid)| session_summary(&dir, sid))
+            .collect();
+        // `session_id` comes from the DIRECTORY entry, never from the survivors:
+        // one unreadable newest chain (a killed run, a truncated line) must not
+        // make an older session look current, and it must not make the answer
+        // `null` while a session exists. Such a session still appears, with an
+        // `error` key - a reader can see that something is there and is broken.
+        let newest = shown
+            .first()
+            .map(|(_, sid)| serde_json::Value::String(sid.clone()))
+            .unwrap_or(serde_json::Value::Null);
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            serde_json::json!({ "schema": 1, "session_id": newest, "sessions": sessions })
+        );
+    } else if shown.is_empty() {
+        let _ = writeln!(std::io::stdout(), "(no sessions)");
+    } else {
+        let mut out = std::io::stdout().lock();
+        for (_, sid) in &shown {
+            let _ = writeln!(out, "{sid}");
         }
     }
     0
+}
+
+/// One session's entry for `ps --json`, from the root of its audit chain.
+///
+/// The `SESSION_START` leaf is the only place a session states what it was
+/// GIVEN: the resolved filesystem policy and the egress posture, written before
+/// the child exists. Reading it back is the reason this command needs no state
+/// of its own - and the reason the answer cannot drift from what was enforced.
+///
+/// The leaf records nothing for a session the backend armed before it computed
+/// its policy (the AppContainer path arms its root first), so the `capabilities`
+/// key is ABSENT there rather than empty: "not recorded" and "allowed nothing"
+/// must stay distinguishable.
+pub(crate) fn session_summary(dir: &std::path::Path, sid: &str) -> serde_json::Value {
+    use std::io::BufRead;
+    let unreadable = |reason: &str| {
+        serde_json::json!({ "session_id": sid, "error": reason })
+    };
+    let path = dir.join(format!("{sid}.ndjson"));
+    let Ok(file) = std::fs::File::open(path) else {
+        return unreadable("root_unreadable");
+    };
+    // Only the root leaf is wanted, and it is the first line: a long session's
+    // chain is thousands of leaves, and this command must not read them.
+    let mut first = String::new();
+    if std::io::BufReader::new(file).read_line(&mut first).is_err() {
+        return unreadable("root_unreadable");
+    }
+    let Ok(leaf) = serde_json::from_str::<serde_json::Value>(first.trim()) else {
+        return unreadable("root_unreadable");
+    };
+    if leaf.get("op").and_then(|op| op.as_str()) != Some(audit::session_start::OP_SESSION_START) {
+        return unreadable("root_not_session_start");
+    }
+
+    let mut entry = serde_json::json!({
+        "session_id": sid,
+        "started": leaf.get("ts").cloned().unwrap_or(serde_json::Value::Null),
+        "command": leaf.get("command").cloned().unwrap_or(serde_json::Value::Null),
+    });
+
+    let mut capabilities = serde_json::Map::new();
+    if let Some(write) = leaf.get("fs_readwrite") {
+        capabilities.insert("write".into(), write.clone());
+        capabilities.insert(
+            "read_only".into(),
+            leaf.get("fs_readonly")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([])),
+        );
+        // Deny PATHS never leave the leaf's reader as paths: this output is
+        // pasted into tickets and CI logs, and the classes are what a reader
+        // needs. The leaf itself keeps the paths, where the reviewer wants them.
+        let mut classes: Vec<&str> = leaf
+            .get("fs_deny")
+            .and_then(|deny| deny.as_array())
+            .map(|deny| {
+                deny.iter()
+                    .filter_map(|p| p.as_str())
+                    .map(|p| caps::deny_class_token(std::path::Path::new(p)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        classes.sort_unstable();
+        classes.dedup();
+        capabilities.insert("denied_classes".into(), serde_json::json!(classes));
+    }
+    if let Some(posture) = leaf.get("net_posture") {
+        capabilities.insert(
+            "network".into(),
+            serde_json::json!({
+                "posture": posture,
+                "allow": leaf.get("net_allow").cloned().unwrap_or_else(|| serde_json::json!([])),
+            }),
+        );
+    }
+    if !capabilities.is_empty() {
+        entry["capabilities"] = serde_json::Value::Object(capabilities);
+    }
+    entry
 }
 
 fn audit_cmd(action: cli::AuditAction) -> i32 {
@@ -872,6 +979,8 @@ fn run_cmd(
     allow_host_loopback: bool,
     // M9: `--allow-lan`, the explicit escape hatch for the private/LAN deny.
     allow_lan: bool,
+    // `--no-capabilities`: do not publish the oracle mount for this session.
+    no_capabilities: bool,
     cmd: Vec<String>,
 ) -> i32 {
     // Backend selection is refused before anything is spawned or created. The
@@ -933,6 +1042,7 @@ fn run_cmd(
         runner,
         allow_host_loopback,
         allow_lan,
+        no_capabilities,
         &cmd,
     ) {
         Ok(code) => code,
@@ -974,6 +1084,8 @@ fn run_inner(
     allow_host_loopback: bool,
     // M9: `--allow-lan`, threaded to the listener the MXC path starts.
     allow_lan: bool,
+    // `--no-capabilities`: the oracle is optional, and this is where it stops.
+    no_capabilities: bool,
     cmd: &[String],
 ) -> Result<i32> {
     let cwd = std::env::current_dir().context("get current directory")?;
@@ -1036,6 +1148,7 @@ fn run_inner(
         enable_runner,
         allow_host_loopback,
         allow_lan,
+        no_capabilities,
         cmd,
     };
     backend::select(backend)?.run(&req)

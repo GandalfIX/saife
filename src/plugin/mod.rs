@@ -190,6 +190,137 @@ impl std::fmt::Debug for FacadeTarget {
     }
 }
 
+/// A mount served inside the supervisor process: no listener, no port, no token.
+///
+/// The relay path exists for a sidecar, because a sidecar is a separate process
+/// reachable only over loopback and it must be able to tell a supervisor request
+/// from a direct one. A capability that is a pure function of session state has
+/// nothing to relay to, and giving it a listener would open a host port and mint
+/// a credential for no isolation: the answer already lives in the supervisor's
+/// own memory, and the workload is the only party the answer is for.
+pub trait LocalFacade: Send + Sync {
+    /// Answer one request the mount already declared. `origin_form` is the path
+    /// plus its query, exactly as the workload sent it: the declaration check
+    /// strips the query to match, and the handler is where it means something.
+    fn handle(&self, method: &str, origin_form: &str) -> LocalReply;
+}
+
+/// One local answer: a status line and a body.
+///
+/// Headers are the proxy's business (it always answers `Connection: close` and
+/// a JSON content type for this route), so a handler cannot smuggle a header
+/// into a response the workload reads.
+#[derive(Debug, Clone)]
+pub struct LocalReply {
+    pub status: &'static str,
+    pub body: String,
+    /// The answer the handler reached, for the audit leaf the proxy writes
+    /// (`granted` / `denied` / `unlisted`, or `card`). `None` on a protocol error:
+    /// a malformed request decided nothing, and the chain must not say it did.
+    pub decision: Option<&'static str>,
+}
+
+impl LocalReply {
+    /// A 200 whose body is a policy answer: the decision is what the leaf records.
+    pub fn ok_json_decision(body: String, decision: &'static str) -> Self {
+        Self {
+            status: "200 OK",
+            body,
+            decision: Some(decision),
+        }
+    }
+
+    pub fn bad_request(body: String) -> Self {
+        Self {
+            status: "400 Bad Request",
+            body,
+            decision: None,
+        }
+    }
+
+    pub fn not_found(body: String) -> Self {
+        Self {
+            status: "404 Not Found",
+            body,
+            decision: None,
+        }
+    }
+
+    /// The status code, for a leaf that records it.
+    pub fn status_code(&self) -> u16 {
+        self.status
+            .split(' ')
+            .next()
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+/// A local mount: the manifest's declared operations, and the handler behind them.
+///
+/// `Clone` because [`FacadeRoute`] is cloned out of the registry for each request
+/// (the registry cannot hand out a reference under its lock). Cloning shares the
+/// handler: the policy lives for the session either way.
+#[derive(Clone)]
+pub struct LocalMount {
+    pub mount: String,
+    pub operations: Vec<Operation>,
+    handler: std::sync::Arc<dyn LocalFacade>,
+}
+
+impl LocalMount {
+    pub fn new(
+        mount: &str,
+        operations: Vec<Operation>,
+        handler: std::sync::Arc<dyn LocalFacade>,
+    ) -> Self {
+        Self {
+            mount: mount.to_string(),
+            operations,
+            handler,
+        }
+    }
+
+    pub fn handle(&self, method: &str, origin_form: &str) -> LocalReply {
+        self.handler.handle(method, origin_form)
+    }
+}
+
+impl std::fmt::Debug for LocalMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalMount")
+            .field("mount", &self.mount)
+            .field("operations", &self.operations)
+            .finish()
+    }
+}
+
+/// What a mount is served by: a sidecar over loopback, or the supervisor itself.
+#[derive(Clone, Debug)]
+pub enum FacadeRoute {
+    Relay(FacadeTarget),
+    Local(LocalMount),
+}
+
+impl FacadeRoute {
+    pub fn mount(&self) -> &str {
+        match self {
+            FacadeRoute::Relay(t) => &t.mount,
+            FacadeRoute::Local(t) => &t.mount,
+        }
+    }
+
+    /// The `(method, path)` pairs the proxy will relay or answer. One accessor
+    /// for both kinds: the declaration is the reviewed surface either way, and a
+    /// local mount must not be the one kind whose declaration is not checked.
+    pub fn operations(&self) -> &[Operation] {
+        match self {
+            FacadeRoute::Relay(t) => &t.operations,
+            FacadeRoute::Local(t) => &t.operations,
+        }
+    }
+}
+
 /// This session's mounts.
 ///
 /// Interior mutability is what lets the supervisor keep the order "proxy binds,
@@ -200,7 +331,7 @@ impl std::fmt::Debug for FacadeTarget {
 /// `--block-net` both use it).
 #[derive(Debug, Default)]
 pub struct FacadeRegistry {
-    by_mount: Mutex<HashMap<String, FacadeTarget>>,
+    by_mount: Mutex<HashMap<String, FacadeRoute>>,
 }
 
 impl FacadeRegistry {
@@ -208,23 +339,44 @@ impl FacadeRegistry {
         Self::default()
     }
 
-    /// Register a mount. A duplicate is refused: two plugins answering for one
-    /// facade host would make the audit useless and the routing arbitrary.
+    /// Register a relay mount. A duplicate is refused: two mounts answering for
+    /// one facade host would make the audit useless and the routing arbitrary.
     pub fn insert(&self, target: FacadeTarget) -> Result<()> {
+        self.insert_route(FacadeRoute::Relay(target))
+    }
+
+    /// Register a mount the supervisor answers itself.
+    pub fn insert_local(&self, mount: LocalMount) -> Result<()> {
+        self.insert_route(FacadeRoute::Local(mount))
+    }
+
+    fn insert_route(&self, route: FacadeRoute) -> Result<()> {
+        let name = route.mount().to_string();
         let mut map = self.by_mount.lock().unwrap_or_else(|e| e.into_inner());
-        if map.contains_key(&target.mount) {
+        if map.contains_key(&name) {
             bail!(
-                "facade_mount_taken: a mount named `{}` is already registered in this session",
-                target.mount
+                "facade_mount_taken: a mount named `{name}` is already registered in this session"
             );
         }
-        map.insert(target.mount.clone(), target);
+        map.insert(name, route);
         Ok(())
     }
 
-    /// The target for `mount`, cloned: the registry is shared with the async
-    /// handlers, so it cannot hand out a reference.
+    /// The relay target for `mount`, for the tests that assert what a sidecar
+    /// mount points at. Production code asks [`route`], because one accessor for
+    /// both kinds is what keeps a local mount from skipping the declaration check.
+    ///
+    /// [`route`]: FacadeRegistry::route
+    #[cfg(test)]
     pub fn lookup(&self, mount: &str) -> Option<FacadeTarget> {
+        match self.route(mount) {
+            Some(FacadeRoute::Relay(target)) => Some(target),
+            _ => None,
+        }
+    }
+
+    /// What serves `mount`, if anything.
+    pub fn route(&self, mount: &str) -> Option<FacadeRoute> {
         self.by_mount
             .lock()
             .unwrap_or_else(|e| e.into_inner())

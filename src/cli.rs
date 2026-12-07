@@ -444,6 +444,17 @@ pub enum Cmd {
         #[arg(long)]
         allow_lan: bool,
 
+        /// Do not publish the capability oracle (`caps.sandbox.invalid`) for
+        /// this session.
+        ///
+        /// The oracle answers what the policy allows, for a tool inside the
+        /// session that wants to plan instead of failing. It is read-only and
+        /// carries no capability, but it is a surface the workload can query,
+        /// and an operator who wants none at all turns it off here. The count
+        /// of surfaces shrinks; nothing else changes.
+        #[arg(long)]
+        no_capabilities: bool,
+
         /// Reuse an existing session id (re-derive its profile + ACLs).
         #[arg(long, value_name = "SID", hide = true)]
         sid: Option<String>,

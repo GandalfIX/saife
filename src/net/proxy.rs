@@ -219,6 +219,11 @@ struct ConnCtx {
     /// Per-launch attribution counters (ADR-0004 guardrail 1). Shared with the
     /// handle, so the launch path reads exactly what this listener counted.
     counters: Arc<LaunchCounters>,
+    /// This listener's audit budget for local-mount checks. A check spends no
+    /// capability, so there is no security reason to leave no trace — and every
+    /// reason to bound the trace, because the oracle is the one endpoint a
+    /// workload may call in a loop.
+    checks: RefusalBudget,
     /// This listener's audit budget for credential-less refusals (P1.6(a)).
     no_token: RefusalBudget,
     /// The same budget for a credential that is not this run's (P1.6, blocking
@@ -494,6 +499,53 @@ fn emit_facade(
     if let Some(code) = status {
         e.insert("status".into(), json!(code));
     }
+    writer.append(e)?;
+    Ok(())
+}
+
+/// One line for the checks a listener did NOT record individually.
+///
+/// `suppressed` is the same field the refusal aggregates carry (and the same
+/// window arithmetic), so a reader sums one column across both budgets.
+fn emit_capability_check_suppressed(
+    writer: &AuditWriter,
+    mount: &str,
+    suppressed: u64,
+) -> Result<()> {
+    use serde_json::{Map, json};
+    let mut e = Map::new();
+    e.insert("op".into(), json!("CAPABILITY_CHECK"));
+    e.insert("mount".into(), json!(mount));
+    e.insert("disposition".into(), json!("allow"));
+    e.insert("suppressed".into(), json!(suppressed));
+    writer.append(e)?;
+    Ok(())
+}
+
+/// One line for a request a LOCAL mount answered.
+///
+/// `op` is `CAPABILITY_CHECK` rather than `FACADE`: a relay forwards to a sidecar
+/// and this one never leaves the supervisor, so the two must not be one op in a
+/// chain a reader greps. The budgeted shape is [`RefusalBudget`]'s: a check that
+/// spends no capability still leaves evidence that the oracle was used.
+fn emit_capability_check(
+    writer: &AuditWriter,
+    mount: &str,
+    origin_form: &str,
+    disposition: &str,
+    decision: Option<&str>,
+    status: u16,
+    req_id: Option<u64>,
+) -> Result<()> {
+    use serde_json::{Map, json};
+    let mut e = Map::new();
+    e.insert("op".into(), json!("CAPABILITY_CHECK"));
+    e.insert("mount".into(), json!(mount));
+    e.insert("path".into(), json!(origin_form));
+    e.insert("disposition".into(), json!(disposition));
+    e.insert("reason".into(), json!(decision));
+    e.insert("status".into(), json!(status));
+    e.insert("req_id".into(), json!(req_id));
     writer.append(e)?;
     Ok(())
 }
@@ -1110,6 +1162,11 @@ fn spawn_inner(cfg: ProxyConfig, permit_loopback: bool) -> Result<ProxyHandle> {
         counters: Arc::clone(&counters),
         no_token: RefusalBudget::new(),
         foreign_token: RefusalBudget::new(),
+        // A local mount's requests are answered from memory and spend no
+        // capability, but a workload can ask in a loop: first N get a leaf, the
+        // rest are aggregated. Same budget shape as the refusals, so "was the
+        // oracle used to map the sandbox?" is answerable and bounded.
+        checks: RefusalBudget::new(),
         facade,
     });
 
@@ -3393,6 +3450,8 @@ enum FacadeAction {
     OperationNotDeclared,
     /// Relay this request to the sidecar behind the mount.
     Relay { mount: String, target: FacadeTarget },
+    /// Answer this request in the supervisor process: no sidecar, no port.
+    Local { target: crate::plugin::LocalMount },
 }
 
 /// The facade routing decision, as one pure function so its table is testable
@@ -3413,7 +3472,7 @@ fn facade_action(
     let Some(label) = crate::plugin::facade_mount(host) else {
         return FacadeAction::NotFacade;
     };
-    let Some(target) = facade.lookup(&label.to_ascii_lowercase()) else {
+    let Some(route) = facade.route(&label.to_ascii_lowercase()) else {
         return FacadeAction::UnknownMount;
     };
     // Any method is relayable *if the manifest declares it*: the declaration is the
@@ -3426,16 +3485,19 @@ fn facade_action(
     // The path the sidecar will receive, with the query stripped: a manifest
     // declares paths, not queries.
     let path = origin_form.split('?').next().unwrap_or(origin_form);
-    let declared = target
-        .operations
+    let declared = route
+        .operations()
         .iter()
         .any(|op| op.method.eq_ignore_ascii_case(method) && op.path == path);
     if !declared {
         return FacadeAction::OperationNotDeclared;
     }
-    FacadeAction::Relay {
-        mount: target.mount.clone(),
-        target,
+    match route {
+        crate::plugin::FacadeRoute::Relay(target) => FacadeAction::Relay {
+            mount: target.mount.clone(),
+            target,
+        },
+        crate::plugin::FacadeRoute::Local(target) => FacadeAction::Local { target },
     }
 }
 
@@ -3805,6 +3867,59 @@ async fn handle_forward(
                 fwd.origin_form.as_str(),
             )
             .await?;
+            return Ok(());
+        }
+        FacadeAction::Local { target } => {
+            // A local mount answers from the supervisor's own memory: no sidecar
+            // to frame a request for, no dial, and no audit leaf per request
+            // (a check spends no capability and is the one endpoint an agent may
+            // call in a loop; a leaf per call would flood a chain whose value is
+            // that every entry matters).
+            if content_length(head).unwrap_or(0) > MAX_FACADE_BODY {
+                write_response(
+                    &mut sock,
+                    "413 Payload Too Large",
+                    "Content-Type: text/plain\r\nConnection: close\r\n",
+                    "facade_body_too_large\n",
+                )
+                .await;
+                return Ok(());
+            }
+            let reply = target.handle(method, fwd.origin_form.as_str());
+            // The audit footprint is budgeted, not per request: a tier-1 answer
+            // for the first few checks, then one aggregate per window when the
+            // rest are refused as `nothing` (the same arithmetic the refusals use,
+            // so a loop costs a chain screen and not a chain).
+            let code = reply.status_code();
+            let disposition = if code < 400 { "allow" } else { "deny" };
+            match ctx.checks.spend() {
+                RefusalLeaf::Individual => {
+                    let _ = emit_capability_check(
+                        &ctx.writer,
+                        "caps",
+                        fwd.origin_form.as_str(),
+                        disposition,
+                        reply.decision,
+                        code,
+                        Some(req_id),
+                    );
+                }
+                RefusalLeaf::Aggregate { suppressed } => {
+                    let _ = emit_capability_check_suppressed(&ctx.writer, "caps", suppressed);
+                }
+                RefusalLeaf::Nothing => {}
+            }
+            // Drain a declared body before answering: closing a socket that still
+            // holds unread inbound data makes Windows send a RST, and the RST can
+            // destroy the tail of THIS response before the client reads it.
+            let _ = read_body(&mut sock, head, leftover).await;
+            write_response(
+                &mut sock,
+                reply.status,
+                "Content-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n",
+                &reply.body,
+            )
+            .await;
             return Ok(());
         }
     }

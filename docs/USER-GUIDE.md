@@ -779,6 +779,84 @@ Two limits worth knowing before relying on it: the runner's container reaches th
 network at all; and the audit chain records the facade requests, not what happens inside the
 container.
 
+## 8b. Asking what the session allows (the capability oracle)
+
+An agent that plans before it acts should not have to find the limits by failing at
+them. Every session carries a small read-only endpoint, `caps.sandbox.invalid`, and any
+tool inside can ask it two questions.
+
+| question | call |
+|---|---|
+| what was this session given? | `GET /` |
+| may I read, write or execute this path? | `GET /check?path=C:\work\a.txt&mode=write` |
+| may I reach this host? | `GET /check?host=crates.io&mode=connect` |
+
+```powershell
+curl.exe -sS "http://caps.sandbox.invalid/check?path=C:\work\a.txt&mode=write"
+{"schema":1,"path":"C:\\work\\a.txt","mode":"write","decision":"granted","reason":"granted_readwrite"}
+```
+
+There are three answers, and the last two are not the same no:
+
+| `decision` | meaning | what an agent does next |
+|---|---|---|
+| `granted` | a rule allows this mode here | proceed |
+| `denied` | a rule **names** this path or host | stop: an exposure is decided before the session starts |
+| `unlisted` | no rule mentions it | try once; a failure is the default, not a fault |
+
+`denied` carries a class instead of a path - `credential_store`, `credential_tool`,
+`control_plane`, `policy_deny` - and for a host the reasons are `hard_deny`,
+`network_blocked`, `host_denied`. An `unlisted` host says whether the session would have
+a static-rule answer: `no_static_rule`, with a `prompt` field that states whether the
+session would ask the operator, and a `scope` field that says this covers the static
+lists only. An allow-listed
+host answers `granted` with a caveat: the name is allowed, and the proxy still checks the
+address it resolves to.
+
+The answer comes from the policy the session **applied**, not from the profile file: a
+`--allow` flag or `--allow-cwd` is reflected, and the filesystem comparison is the same
+`path_covers` the launch pre-flight uses. What it deliberately does not do:
+
+- no directory listing, and no walk of any tree;
+- no list of denied paths - only the class, because that list is an index of where the
+  secrets are and this answer ends up in a model's transcript;
+- it never opens the path, so a path that does not exist answers exactly like one that
+  exists and was not granted. It cannot be used to test for existence.
+
+A tool finds out it is contained by reading `SAIFE_SESSION_SID`, which `saife run` sets
+on both backends to the same id the audit chain and `saife ps` use; `HTTP_PROXY` alone is
+not proof, because a host shell can carry one and a session with no listener has none.
+
+Where it exists: `--backend mxc` in every posture (a `--block-net` session binds a
+listener that carries the `blocked` posture, so the mount costs no egress grant), and
+`--backend appcontainer` when the network is not blocked. It is absent under
+`appcontainer --block-net` (that backend registers no loopback exemption there) and
+absent entirely with `--no-capabilities`.
+
+It is not a security decision: the mount is read-only, spends no capability, and a
+`granted` answer is not permission - the operating system's verdict still wins.
+
+For a reader on the host, `saife ps --json` shows what each session was given, taken
+from its `SESSION_START` leaf:
+
+```json
+{"schema":1,"session_id":"20261206-233148-08884","sessions":[
+  {"session_id":"20261206-233148-08884","started":"2026-12-06T23:31:48Z","command":"cmd /c net.cmd",
+   "capabilities":{"write":["C:\\Users\\marku\\AppData\\Local\\Temp\\capsprobe"],
+                   "read_only":["C:\\Users\\marku\\projekte\\saife\\target\\debug"],
+                   "denied_classes":["control_plane","credential_store","credential_tool"],
+                   "network":{"posture":"allow_list","allow":["*.crates.io"]}}}]}
+```
+
+`saife ps --all` lists every session rather than the newest. Every backend now records
+the filesystem policy on its root, so a `capabilities` key is always present; a chain
+that cannot be read at all is reported as a session with an `error` key rather than
+being dropped, and never as "allowed nothing".
+
+An agent-facing skill and a one-command shim live in
+`contrib/opencode-skill/saife-caps/`; the shim's exit code is the decision (0 granted,
+2 unlisted, 3 denied).
+
 ## 9. Troubleshooting
 
 | Symptom | Cause | Fix |

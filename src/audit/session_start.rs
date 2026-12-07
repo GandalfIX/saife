@@ -302,7 +302,28 @@ pub struct SessionStartFacts {
     /// are the deployment's identity; a leaf that names them can be compared
     /// against the policy directory after the fact.
     policy: Option<PolicyFacts>,
+    /// The egress posture this session launches with, when the caller resolved
+    /// one. Recorded on the same principle as the filesystem facts: a reader
+    /// must be able to answer "could this session reach the network?" without
+    /// the profile file it was launched from, and `saife ps --json` is one of
+    /// those readers.
+    network: Option<NetworkFacts>,
 }
+
+/// The egress posture, as the leaf states it: the mode's name and, in
+/// allow-list mode, the hosts it may reach. Denials are not listed - the host
+/// deny has a single source (`network.denyDomain`) that a reader can check
+/// against the profile, while an allow-list built from a named network profile
+/// cannot be recovered from the profile name alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkFacts {
+    pub posture: &'static str,
+    pub allow: Vec<String>,
+}
+
+/// The two posture tokens the leaf records.
+pub const NET_POSTURE_BLOCKED: &str = "blocked";
+pub const NET_POSTURE_ALLOW_LIST: &str = "allow_list";
 
 impl SessionStartFacts {
     /// Facts for the AppContainer backend: the DACL tier by construction, and the
@@ -322,6 +343,7 @@ impl SessionStartFacts {
             loopback: None,
             exposed_credentials: Vec::new(),
             policy: None,
+            network: None,
         }
     }
 
@@ -367,6 +389,27 @@ impl SessionStartFacts {
     #[allow(dead_code)]
     pub fn with_loopback(mut self, reach: &'static str) -> Self {
         self.loopback = Some(reach);
+        self
+    }
+
+    /// Record the egress posture this session launches with.
+    ///
+    /// Taken as the resolved [`crate::net::NetworkConfig`], not as a profile
+    /// slice, so the leaf states what the listener ENFORCES: a profile that asks
+    /// for no network and a `--block-net` flag both arrive here as
+    /// [`NET_POSTURE_BLOCKED`], which is the honest answer to "could this
+    /// session reach anything?".
+    pub fn with_network(mut self, net: &crate::net::NetworkConfig) -> Self {
+        self.network = Some(match net {
+            crate::net::NetworkConfig::Blocked => NetworkFacts {
+                posture: NET_POSTURE_BLOCKED,
+                allow: Vec::new(),
+            },
+            crate::net::NetworkConfig::Allow { allow_domain, .. } => NetworkFacts {
+                posture: NET_POSTURE_ALLOW_LIST,
+                allow: allow_domain.clone(),
+            },
+        });
         self
     }
 
@@ -529,6 +572,18 @@ impl SessionStart {
         )
     }
 
+    /// Supply the enforced filesystem policy before the leaf is written.
+    ///
+    /// A builder for the same reason [`Self::record_tier`] is one: the facts stay
+    /// private, so no caller can half-fill a leaf. The AppContainer path arms this
+    /// guard before it builds its grant list (a failure there must still leave a
+    /// root), so it hands the list over here rather than at arm time - and the one
+    /// leaf then describes the DACLs the session actually carries.
+    pub fn with_filesystem(mut self, filesystem: FilesystemFacts) -> Self {
+        self.facts.filesystem = Some(filesystem);
+        self
+    }
+
     /// Record the tier the **probe of the exact request** named, before
     /// [`Self::complete`] or [`Self::refuse`] writes it.
     ///
@@ -675,6 +730,10 @@ fn write_leaf(
     if let Some(reach) = facts.loopback {
         e.insert("loopback".into(), json!(reach));
     }
+    if let Some(net) = &facts.network {
+        e.insert("net_posture".into(), json!(net.posture));
+        e.insert("net_allow".into(), json!(net.allow));
+    }
     // Exposures and the machine policy are session posture: stderr warns while
     // it runs, and the audit is what proves afterwards that this session could
     // read `~/.kube/config`.
@@ -819,6 +878,60 @@ mod tests {
         let leaves = leaves(&sid);
         cleanup(&sid);
         assert_eq!(leaves[0]["loopback"], json!(LOOPBACK_OPEN_UNSCOPED));
+    }
+
+    /// The egress posture is a session fact like the filesystem one: a reader
+    /// must be able to answer "could this session reach anything?" from the leaf
+    /// alone, which is what `saife ps --json` does.
+    #[test]
+    fn the_leaf_records_the_egress_posture_and_its_allow_list() {
+        let sid = fresh_sid("net-allow");
+        {
+            let writer = Arc::new(AuditWriter::open(&sid, false).unwrap());
+            let net = crate::net::NetworkConfig::Allow {
+                allow_domain: vec!["*.crates.io".to_string()],
+                deny_domain: vec![],
+                prompt_enabled: true,
+                on_unavailable: "deny".to_string(),
+                upstream_proxy: None,
+                profile_name: None,
+                proxy_port: None,
+                token: None,
+            };
+            let guard = SessionStart::arm(
+                writer,
+                &sid,
+                "cmd /c echo hi",
+                SessionStartFacts::measured(TierFacts::default(), Some(false)).with_network(&net),
+            );
+            guard.complete(Some(LoopbackEndpoint::new(41_237))).unwrap();
+        }
+        let leaves = leaves(&sid);
+        cleanup(&sid);
+        assert_eq!(leaves[0]["net_posture"], json!(NET_POSTURE_ALLOW_LIST));
+        assert_eq!(leaves[0]["net_allow"], json!(["*.crates.io"]));
+    }
+
+    /// A blocked posture records no allow-list at all - the empty array is the
+    /// honest value, because a blocked session can reach nothing.
+    #[test]
+    fn a_blocked_posture_records_no_allow_list() {
+        let sid = fresh_sid("net-blocked");
+        {
+            let writer = Arc::new(AuditWriter::open(&sid, false).unwrap());
+            let guard = SessionStart::arm(
+                writer,
+                &sid,
+                "cmd /c echo hi",
+                SessionStartFacts::measured(TierFacts::default(), Some(false))
+                    .with_network(&crate::net::NetworkConfig::Blocked),
+            );
+            guard.complete(None).unwrap();
+        }
+        let leaves = leaves(&sid);
+        cleanup(&sid);
+        assert_eq!(leaves[0]["net_posture"], json!(NET_POSTURE_BLOCKED));
+        assert_eq!(leaves[0]["net_allow"], json!([]));
     }
 
     #[test]

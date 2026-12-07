@@ -18,6 +18,23 @@ pub struct AllowEntry {
     pub inherit: bool,
 }
 
+impl AllowEntry {
+    /// Does this entry let the workload write through it?
+    pub fn grants_write(&self) -> bool {
+        !self.deny && self.access & FILE_GENERIC_WRITE.0 != 0
+    }
+
+    /// Does this entry let the workload list or read data through it?
+    ///
+    /// `FILE_READ_DATA` is the bit an ancestor traverse grant deliberately
+    /// omits (`ANCESTOR_MASK` carries `READ_ATTRIBUTES` only), so this predicate
+    /// is also what keeps those ancestors out of the oracle's read-only list: a
+    /// directory the workload may stat but not list is not a directory it can use.
+    pub fn grants_read(&self) -> bool {
+        !self.deny && self.access & FILE_READ_DATA.0 != 0
+    }
+}
+
 /// Read-write-execute INCLUDING delete. Granted trees must let the child
 /// create AND delete files: python's tempfile tempdir check does
 /// open+close+unlink on every candidate and rejects any directory whose

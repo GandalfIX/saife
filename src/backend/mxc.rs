@@ -34,6 +34,7 @@ impl ContainmentBackend for MxcBackend {
             req.enable_runner,
             req.allow_host_loopback,
             req.allow_lan,
+            req.no_capabilities,
             req.cmd,
         )
     }
@@ -158,6 +159,8 @@ fn run_mxc_session(
     allow_host_loopback: bool,
     // M9: `--allow-lan`, threaded to the listener this path starts.
     allow_lan: bool,
+    // `--no-capabilities`: publish no oracle mount for this session.
+    no_capabilities: bool,
     cmd: &[String],
 ) -> Result<i32> {
     // Decision 7: `--print-sid` yields the id and returns, exactly as the
@@ -244,6 +247,9 @@ fn run_mxc_session(
         } else {
             audit::session_start::LOOPBACK_CLOSED
         })
+        // The egress posture the listener enforces, recorded before the child
+        // exists like every other fact on this leaf.
+        .with_network(net_cfg)
         // The credential posture this session launches with, resolved through
         // the same `effective_denies` the filesystem policy used - so the leaf
         // cannot describe an exposure the launch does not have.
@@ -265,13 +271,57 @@ fn run_mxc_session(
     //     "proxy binds -> plugins spawn -> child" honest — a request that lands
     //     in between answers `404`, never a stale allow.
     let facade = std::sync::Arc::new(plugin::FacadeRegistry::new());
+    // The capability oracle goes in FIRST, before any plugin: a plugin that
+    // declared the same mount must be refused by `facade_mount_taken` rather than
+    // take the name over, because this is the mount an agent asks about its own
+    // limits and the answer must be the supervisor's.
+    //
+    // It is built from the SAME `MxcFilesystemInput` this request hands the
+    // container, so the card cannot describe a policy the launch does not apply -
+    // the workspace this backend prepends and the launcher's own read-only grant
+    // are in it, and a profile re-derivation missed both.
+    if !no_capabilities {
+        let applied = crate::caps::Applied {
+            backend: "mxc",
+            write: filesystem
+                .readwrite_paths
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            read: filesystem
+                .readonly_paths
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            denied: filesystem
+                .denied_paths
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+        };
+        let policy = std::sync::Arc::new(crate::caps::Policy::from_applied(
+            applied,
+            sid,
+            net_cfg,
+            limits.workload_timeout_secs,
+        ));
+        if let Err(e) = crate::caps::Policy::install(&facade, policy) {
+            eprintln!("[saife] refused: the capability mount could not be published: {e:#}");
+            return Ok(EXIT_REFUSED);
+        }
+    }
     let proxy = start_session_proxy(
         net_cfg,
         limits.prompt_timeout_secs,
         sid,
         audit_writer.clone(),
         std::sync::Arc::clone(&facade),
-        enable_runner || !plugins.is_empty(),
+        // The oracle is a facade mount too, so a session that would otherwise
+        // bind nothing still needs the listener: the mount lives in the proxy,
+        // and a blocked session's listener carries the `blocked` posture, so this
+        // buys the mount without buying an origin (T6.1, the same trade `--plugin`
+        // and `--runner` already make).
+        enable_runner || !plugins.is_empty() || !no_capabilities,
         allow_lan,
     )?;
     let proxy_port = proxy.as_ref().map(|(handle, _)| handle.port);

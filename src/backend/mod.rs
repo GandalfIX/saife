@@ -99,6 +99,12 @@ pub struct SessionRequest<'a> {
     pub allow_host_loopback: bool,
     /// `--allow-lan`.
     pub allow_lan: bool,
+    /// `--no-capabilities`: do not publish the oracle mount for this session.
+    ///
+    /// A flag rather than a prebuilt policy: each backend builds the policy from
+    /// the vectors it actually applies (see `caps::Applied`), so the two cannot
+    /// drift from their own launch.
+    pub no_capabilities: bool,
     /// The workload, verbatim: `argv[0]` is the program, the rest are its words.
     pub cmd: &'a [String],
 }

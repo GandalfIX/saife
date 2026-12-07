@@ -3,7 +3,7 @@
 //! Grammar (AC-4.13):
 //!   filter  := clause ( "&" clause )*
 //!   clause  := key ( "=" | "~=" | ">=" | "<=" ) value
-//!   key     := "op" | "disposition" | "host" | "path" | "ts" | "pid" | "seq" | "source" | "scope" | "persisted" | "reason" | "suppressed" | "tier" | "tier_source" | "tier_needs_dacl_augmentation" | "elevated" | "proxy_endpoint" | "expected_tier" | "fs_workspace" | "fs_readwrite" | "fs_readonly" | "fs_deny" | "req_id"
+//!   key     := "op" | "disposition" | "host" | "path" | "ts" | "pid" | "seq" | "source" | "scope" | "persisted" | "reason" | "suppressed" | "tier" | "tier_source" | "tier_needs_dacl_augmentation" | "elevated" | "proxy_endpoint" | "expected_tier" | "fs_workspace" | "fs_readwrite" | "fs_readonly" | "fs_deny" | "net_posture" | "net_allow" | "req_id"
 //!   value   := bare-string (no & or = chars)
 //!
 //! Semantics:
@@ -84,6 +84,16 @@ const KNOWN_KEYS: &[&str] = &[
     "fs_readwrite",
     "fs_readonly",
     "fs_deny",
+    // The egress posture the session launched with, recorded beside the
+    // filesystem policy. `net_posture` is an enum (`blocked` / `allow_list`) and
+    // `net_allow` an array, so an operator can ask "which sessions could reach
+    // crates.io" without reading every chain.
+    "net_posture",
+    "net_allow",
+    // The HTTP status of a facade answer (and of the capability checks, which
+    // reuse it). Written since P4.1 and never registered, so `status=404` could
+    // not be asked - the same defect this list exists to prevent.
+    "status",
     // M8 follow-up (2026-11-09 verdict doc): `req_id` correlates the leaves one
     // request produces — the admission `allow` and the post-dial `deny` that
     // can still refuse it — so "what happened to request 17?" is the question
@@ -97,7 +107,14 @@ const KNOWN_KEYS: &[&str] = &[
 ///
 /// Comparing them as scalars would match nothing, which is indistinguishable from
 /// "no such leaf" — the same failure `BOOL_KEYS` exists to prevent.
-const ARRAY_KEYS: &[&str] = &["fs_readwrite", "fs_readonly", "fs_deny"];
+const ARRAY_KEYS: &[&str] = &[
+    "fs_readwrite",
+    "fs_readonly",
+    "fs_deny",
+    // A host `~=` needle is the question an operator actually asks
+    // (`net_allow~=crates.io`); compared as a scalar it would match nothing.
+    "net_allow",
+];
 
 /// Leaf keys whose value is a JSON boolean, so `=true` / `=false` compare against
 /// the boolean rather than a string.
@@ -119,7 +136,7 @@ const BOOL_KEYS: &[&str] = &["persisted", "elevated", "tier_needs_dacl_augmentat
 /// still selects a leaf whose `req_id` is JSON null, and a leaf that carries
 /// the key at all never reaches this path: `clause_matches` returns `false` on
 /// a missing key, so absence is not an id.
-const INT_KEYS: &[&str] = &["req_id"];
+const INT_KEYS: &[&str] = &["req_id", "status"];
 
 /// The value that means *this leaf established nothing* — JSON `null`.
 ///
@@ -145,6 +162,7 @@ const ENUM_KEYS: &[&str] = &[
     "tier",
     "tier_source",
     "expected_tier",
+    "net_posture",
 ];
 
 impl Filter {
@@ -552,6 +570,28 @@ mod tests {
     fn missing_key_does_not_match() {
         let f = Filter::parse("op=CONNECT").unwrap();
         assert!(!f.matches(&leaf(&[("host", json!("x"))])));
+    }
+
+    /// Both egress keys are part of the grammar, and each is typed the way the
+    /// leaf writes it: an enum compared as an array, or an array compared as a
+    /// scalar, matches nothing and reads like "no such leaf".
+    #[test]
+    fn the_egress_keys_are_filterable() {
+        let posture = Filter::parse("net_posture=allow_list").unwrap();
+        assert!(posture.matches(&leaf(&[("net_posture", json!("allow_list"))])));
+        assert!(!posture.matches(&leaf(&[("net_posture", json!("blocked"))])));
+
+        let host = Filter::parse("net_allow~=crates.io").unwrap();
+        assert!(host.matches(&leaf(&[("net_allow", json!(["*.crates.io"]))])));
+        assert!(!host.matches(&leaf(&[("net_allow", json!(["docs.rs"]))])));
+
+        let exact = Filter::parse("net_allow=docs.rs").unwrap();
+        assert!(exact.matches(&leaf(&[("net_allow", json!(["docs.rs"]))])));
+
+        // A status is a number: compared as a string it matches nothing.
+        let not_found = Filter::parse("status=404").unwrap();
+        assert!(not_found.matches(&leaf(&[("status", json!(404))])));
+        assert!(!not_found.matches(&leaf(&[("status", json!(200))])));
     }
 
     #[test]
