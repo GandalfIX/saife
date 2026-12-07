@@ -125,40 +125,49 @@ impl LearnedStore {
     pub fn lookup(&self, host: &str) -> Option<LearnedDecision> {
         let h = host.trim_end_matches('.').to_ascii_lowercase();
         // Deny first (matches the pipeline: learned-deny precedes allow).
-        if let Some(scope) = self.match_entry(&h, &self.deny) {
+        if let Some((_, scope)) = self.match_entry(&h, &self.deny) {
             return Some(LearnedDecision {
                 allow: false,
                 scope,
             });
         }
-        if let Some(scope) = self.match_entry(&h, &self.allow) {
+        if let Some((_, scope)) = self.match_entry(&h, &self.allow) {
             return Some(LearnedDecision { allow: true, scope });
         }
         None
     }
 
     /// Match `h` against the entry map using host-exact or suffix semantics.
-    fn match_entry(&self, h: &str, map: &BTreeMap<String, String>) -> Option<String> {
-        // Exact host match first.
+    ///
+    /// An exact entry wins. Among covering suffix entries the LONGEST suffix wins,
+    /// so the rule that answers is the most specific one and does not depend on
+    /// `BTreeMap` order: with `example.com` and `z.example.com` both recorded,
+    /// `a.z.example.com` is answered by `z.example.com`. The scope string is
+    /// `"suffix"` either way, which is why the order was invisible while `lookup`
+    /// returned only the scope; the session memory resolves the same way, and the
+    /// two stores must not answer "which rule matched" differently.
+    ///
+    /// Returns `(matched entry host, scope)`. The entry host is what an audit
+    /// reader needs to reconstruct a wildcard rule, so it is kept here rather than
+    /// thrown away at the first match.
+    fn match_entry(&self, h: &str, map: &BTreeMap<String, String>) -> Option<(String, String)> {
         if let Some(scope) = map.get(h) {
-            return Some(scope.clone());
+            return Some((h.to_string(), scope.clone()));
         }
-        // Suffix match: an entry whose scope is "suffix" matches `h` if `h`
-        // is the apex or any subdomain of the entry's host. The entry host
-        // may carry a leading `*.` (the wildcard form used at the prompt,
-        // matching the `matcher::matches` convention); strip it to recover
-        // the bare suffix, then require `h == suffix` (apex) or `h` ends with
-        // `.suffix` (subdomain). The leading-dot boundary prevents suffix
-        // crossing dots (`npmjs.org.evil.io` does not match `npmjs.org`).
+        let mut best: Option<(&str, &String)> = None;
         for (entry_host, scope) in map {
-            if scope == "suffix" {
-                let suffix = entry_host.strip_prefix("*.").unwrap_or(entry_host);
-                if h == suffix || h.ends_with(&format!(".{suffix}")) {
-                    return Some(scope.clone());
-                }
+            if scope != "suffix" {
+                continue;
+            }
+            let suffix = entry_host.strip_prefix("*.").unwrap_or(entry_host);
+            if !super::matcher::matches_suffix(h, suffix) {
+                continue;
+            }
+            if best.is_none_or(|(current, _)| suffix.len() > current.len()) {
+                best = Some((suffix, scope));
             }
         }
-        None
+        best.map(|(suffix, scope)| (suffix.to_string(), scope.clone()))
     }
 
     /// Record a permanent decision. `scope` is `"host"` or `"suffix"`.
@@ -482,6 +491,36 @@ mod tests {
         );
         // Does not cross dots.
         assert!(store.lookup("npmjs.org.evil.io").is_none());
+
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Two suffix rules can cover one host; the most specific one answers. The
+    /// choice is by suffix length, not by `BTreeMap` order — `example.com` sorts
+    /// before `z.example.com` and would win a first-match walk, which is what the
+    /// session memory must not answer differently from.
+    #[test]
+    fn the_longest_covering_suffix_is_the_rule_that_matches() {
+        let tmp = temp_dir("longest-suffix");
+        let mut store = LearnedStore::load_in(&tmp, Some("test-longest")).unwrap();
+        store.record("*.example.com", "suffix", true).unwrap();
+        store.record("*.z.example.com", "suffix", true).unwrap();
+
+        assert_eq!(
+            store.match_entry("a.z.example.com", &store.allow),
+            Some(("z.example.com".to_string(), "suffix".to_string())),
+            "the longer suffix must answer, not the alphabetically first one"
+        );
+        assert_eq!(
+            store.match_entry("a.example.com", &store.allow),
+            Some(("example.com".to_string(), "suffix".to_string()))
+        );
+        // An exact entry still wins over any covering suffix.
+        store.record("a.z.example.com", "host", true).unwrap();
+        assert_eq!(
+            store.match_entry("a.z.example.com", &store.allow),
+            Some(("a.z.example.com".to_string(), "host".to_string()))
+        );
 
         std::fs::remove_dir_all(&tmp).ok();
     }

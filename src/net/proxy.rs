@@ -48,7 +48,7 @@ use crate::net::learned::{LearnedDecision, LearnedStore};
 use crate::net::matcher::{self, DenyReason, Verdict};
 use crate::net::prompt::{
     OverloadCause, PromptConfig, PromptCoordinator, PromptOutcome, PromptPolicy, PromptResult,
-    UnavailableCause, is_loopback_host,
+    UnavailableCause, is_loopback_host, is_session_scope,
 };
 use crate::net::token::RunToken;
 use crate::net::upstream::{UpstreamDialer, UpstreamError};
@@ -403,6 +403,7 @@ impl ConnCtx {
                     Some(reason),
                     "default",
                     None,
+                    None,
                     false,
                     Some(u32::try_from(suppressed).unwrap_or(u32::MAX)),
                     // A trailing aggregate is not one request (M8).
@@ -430,6 +431,11 @@ fn emit_connect(
     reason: Option<&str>,
     source: &str,
     scope: Option<&str>,
+    // D-5 `suffix`: the `*.{suffix}` a suffix-scoped decision covers. `null` for
+    // an exact-host rule and for every non-prompt leaf. A session wildcard leaves
+    // no learned entry, so this is the only field that makes the rule findable
+    // afterwards; `scope` says only which KIND of rule answered.
+    suffix: Option<&str>,
     persisted: bool,
     suppressed: Option<u32>,
     // M8 (security review 2026-11-09): the request this leaf belongs to. Every
@@ -449,6 +455,7 @@ fn emit_connect(
     e.insert("reason".into(), json!(reason));
     e.insert("source".into(), json!(source));
     e.insert("scope".into(), json!(scope));
+    e.insert("suffix".into(), json!(suffix));
     e.insert("persisted".into(), json!(persisted));
     // How many refusals this leaf stands in for; `null` for a leaf that
     // describes one request. A first-class integer, never text packed into
@@ -1479,36 +1486,41 @@ struct OutcomeAudit {
     wants_persist: bool,
 }
 
+/// The D-5 audit `scope` value for one dialog decision.
+///
+/// A persisted decision carries its rule scope (`host`/`suffix`). A session answer
+/// carries its own (`session`/`session_suffix`): not persisted, but not a one-off
+/// either — the audit has to tell a standing answer from a single click, or a
+/// reader cannot explain why a host (or a whole suffix) stopped prompting. Only
+/// `once` is left, and it is the one that covers this request alone.
+fn audit_scope(persist: bool, scope: &str) -> Option<String> {
+    // "A session answer is never persisted" is structural, not conventional: a
+    // `persist: true` session scope would send `record_learned` a
+    // `scope: "session_suffix"` entry, which `saife learned list` then shows and
+    // `match_entry`'s exact path honours as a host rule.
+    debug_assert!(
+        !(persist && is_session_scope(scope)),
+        "session scope {scope} must never persist"
+    );
+    Some(if persist || is_session_scope(scope) {
+        scope.to_string()
+    } else {
+        "once".to_string()
+    })
+}
+
 fn outcome_audit(outcome: &PromptOutcome) -> OutcomeAudit {
     match outcome {
         PromptOutcome::Decided(PromptResult::Allow { persist, scope, .. }) => OutcomeAudit {
             allowed: true,
             source: "prompt",
-            scope: Some(if *persist {
-                scope.clone()
-            } else if scope == "session" {
-                // Not persisted, but not a one-off either: the audit has to tell a
-                // standing session answer from a single click, or a reader cannot
-                // explain why a host stopped prompting.
-                "session".to_string()
-            } else {
-                "once".to_string()
-            }),
+            scope: audit_scope(*persist, scope),
             wants_persist: *persist,
         },
         PromptOutcome::Decided(PromptResult::Deny { persist, scope, .. }) => OutcomeAudit {
             allowed: false,
             source: "prompt",
-            scope: Some(if *persist {
-                scope.clone()
-            } else if scope == "session" {
-                // Not persisted, but not a one-off either: the audit has to tell a
-                // standing session answer from a single click, or a reader cannot
-                // explain why a host stopped prompting.
-                "session".to_string()
-            } else {
-                "once".to_string()
-            }),
+            scope: audit_scope(*persist, scope),
             wants_persist: *persist,
         },
         PromptOutcome::Decided(PromptResult::NeedsIntent) => OutcomeAudit {
@@ -1544,6 +1556,11 @@ struct Decision {
     source: &'static str,
     scope: Option<String>,
     persisted: bool,
+    /// The `*.{suffix}` a suffix-scoped decision covers ([G-43], D-5 `suffix`):
+    /// `Some` for a `suffix`/`session_suffix` rule, `None` everywhere else. The
+    /// audit leaf is the only record a SESSION wildcard leaves, so without this the
+    /// chain names the kind of rule that answered but not the rule itself.
+    suffix: Option<String>,
     reason: Option<String>,
     /// Denials on the "Explain more" path add `X-Sandbox-Intent-Hint`
     /// ([G-52]): the click rides the intent registry, not the body (a
@@ -1560,6 +1577,7 @@ impl Decision {
             scope: None,
             persisted: false,
             reason: Some(reason.to_string()),
+            suffix: None,
             intent_hint: false,
         }
     }
@@ -1573,6 +1591,7 @@ fn denied_by(reason: DenyReason) -> Decision {
         scope: None,
         persisted: false,
         reason: Some(reason.as_str().to_string()),
+        suffix: None,
         intent_hint: false,
     }
 }
@@ -1592,6 +1611,7 @@ fn emit_decision(writer: &AuditWriter, host: &str, port: u16, d: &Decision, req_
         d.reason.as_deref(),
         d.source,
         d.scope.as_deref(),
+        d.suffix.as_deref(),
         d.persisted,
         // A decision is one request: nothing is suppressed about it.
         None,
@@ -1616,6 +1636,7 @@ async fn decide(ctx: &ConnCtx, host: &str, port: u16) -> Decision {
             scope: None,
             persisted: false,
             reason: Some("loopback_refused".into()),
+            suffix: None,
             intent_hint: false,
         };
     }
@@ -1632,6 +1653,7 @@ async fn decide(ctx: &ConnCtx, host: &str, port: u16) -> Decision {
             scope: None,
             persisted: false,
             reason: Some("network_blocked".into()),
+            suffix: None,
             intent_hint: false,
         };
     }
@@ -1665,6 +1687,7 @@ async fn decide(ctx: &ConnCtx, host: &str, port: u16) -> Decision {
             scope: Some(scope.clone()),
             persisted: true,
             reason: Some("learned deny".into()),
+            suffix: None,
             intent_hint: false,
         };
     }
@@ -1681,6 +1704,7 @@ async fn decide(ctx: &ConnCtx, host: &str, port: u16) -> Decision {
                 scope: None,
                 persisted: false,
                 reason: None,
+                suffix: None,
                 intent_hint: false,
             };
         }
@@ -1701,6 +1725,7 @@ async fn decide(ctx: &ConnCtx, host: &str, port: u16) -> Decision {
             scope: Some(scope.clone()),
             persisted: true,
             reason: None,
+            suffix: None,
             intent_hint: false,
         };
     }
@@ -1726,6 +1751,7 @@ async fn prompt_default(ctx: &ConnCtx, host: &str, port: u16) -> Decision {
             } else {
                 Some("prompting disabled; host not allow-listed".into())
             },
+            suffix: None,
             intent_hint: false,
         };
     }
@@ -1793,12 +1819,20 @@ async fn prompt_default(ctx: &ConnCtx, host: &str, port: u16) -> Decision {
         persisted = record_learned(ctx, host, scope, suffix.as_deref(), allow);
     }
     let reason = outcome_reason(&outcome);
+    // D-5 `suffix`: the wildcard this decision covers. A session grant leaves no
+    // learned-file entry, so the leaf is the only place the rule survives.
+    let suffix = match &outcome {
+        PromptOutcome::Decided(PromptResult::Allow { suffix, .. })
+        | PromptOutcome::Decided(PromptResult::Deny { suffix, .. }) => suffix.clone(),
+        _ => None,
+    };
     Decision {
         allowed: audit.allowed,
         source: audit.source,
         scope: audit.scope,
         persisted,
         reason,
+        suffix,
         intent_hint: matches!(outcome, PromptOutcome::Decided(PromptResult::NeedsIntent)),
     }
 }
@@ -2225,6 +2259,7 @@ fn upstream_error_decision() -> Decision {
         scope: None,
         persisted: false,
         reason: Some("upstream_error".into()),
+        suffix: None,
         intent_hint: false,
     }
 }
@@ -2319,6 +2354,7 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<ConnCtx>) -> Result<()> {
                         Some("no_token"),
                         "default",
                         None,
+                        None,
                         false,
                         None,
                         // A credential-less refusal is not one request (M8).
@@ -2345,6 +2381,7 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<ConnCtx>) -> Result<()> {
                         "deny",
                         Some("no_token_suppressed"),
                         "default",
+                        None,
                         None,
                         false,
                         Some(u32::try_from(suppressed).unwrap_or(u32::MAX)),
@@ -2394,6 +2431,7 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<ConnCtx>) -> Result<()> {
                         Some("foreign_token"),
                         "default",
                         None,
+                        None,
                         false,
                         None,
                         // A credential-less refusal is not one request (M8).
@@ -2408,6 +2446,7 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<ConnCtx>) -> Result<()> {
                         "deny",
                         Some("foreign_token_suppressed"),
                         "default",
+                        None,
                         None,
                         false,
                         Some(u32::try_from(suppressed).unwrap_or(u32::MAX)),

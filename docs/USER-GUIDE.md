@@ -369,19 +369,35 @@ For a host that is neither allowed nor denied, the interactive prompt asks:
 |---|---|
 | Allow once | this request only |
 | Allow for this session (this host) | no more prompts for this host until the session ends; nothing is written to disk |
+| Allow for this session (*.suffix) | no more prompts for the suffix and its subdomains until the session ends; nothing is written to disk |
 | Allow permanently (this host) | written to the learned file |
 | Allow permanently (*.suffix) | the whole domain suffix, written to the learned file |
 | Deny once | this request only |
 | Deny for this session (this host) | refused for the rest of the session without asking again |
+| Deny for this session (*.suffix) | the suffix and its subdomains refused for the rest of the session without asking again |
 | Deny permanently (this host) | written to the learned file |
 | Deny permanently (*.suffix) | written to the learned file |
 | Explain more | the agent's declared intent is shown (D-4), then the prompt returns |
 
-The two **session** answers are the middle ground: a host stops prompting for the
-rest of the run, and nothing is written down — `saife learned list` never shows
-them, and a new launch asks again. They are per host, exact: a session answer for
-`api.example.com` says nothing about `cdn.example.com`, and there is no
-session-wide suffix button.
+The four **session** answers are the middle ground: a host — or a whole suffix —
+stops prompting for the rest of the run, and nothing is written down — `saife
+learned list` never shows them, and a new launch asks again. They come in the
+same two scopes as the permanent pair: a session answer for `api.example.com`
+says nothing about `cdn.example.com`, while a session answer for `*.example.com`
+covers both. Resolution is the same as the permanent store's: a denial wins over
+an allowance, within one disposition an exact host wins over a suffix, and the
+most specific (longest) covering suffix answers. The audit names which rule
+answered — `scope=session` or `scope=session_suffix` — and a suffix decision also
+records the wildcard in its `suffix` field.
+
+An IP address gets none of the `*.suffix` buttons: there is no suffix above an
+address, so only the once, this-host and `Explain more` choices appear.
+
+The suffix is the host's last two labels, not the registrable domain: on
+`example.co.uk` the buttons offer `*.co.uk`, just as `foo.github.io` offers
+`*.github.io`. On a shared registry domain that one click covers every site under
+it, so use the this-host choices when the hint names a registry. This build has no
+public-suffix list ([G-43]).
 
 Only the permanent buttons change the learned store, which can be inspected with
 `saife learned list` and pruned with `saife learned revoke <host>`.

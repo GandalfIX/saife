@@ -3,7 +3,7 @@
 //! Grammar (AC-4.13):
 //!   filter  := clause ( "&" clause )*
 //!   clause  := key ( "=" | "~=" | ">=" | "<=" ) value
-//!   key     := "op" | "disposition" | "host" | "path" | "ts" | "pid" | "seq" | "source" | "scope" | "persisted" | "reason" | "suppressed" | "tier" | "tier_source" | "tier_needs_dacl_augmentation" | "elevated" | "proxy_endpoint" | "expected_tier" | "fs_workspace" | "fs_readwrite" | "fs_readonly" | "fs_deny" | "net_posture" | "net_allow" | "req_id"
+//!   key     := "op" | "disposition" | "host" | "path" | "ts" | "pid" | "seq" | "source" | "scope" | "suffix" | "persisted" | "reason" | "suppressed" | "tier" | "tier_source" | "tier_needs_dacl_augmentation" | "elevated" | "proxy_endpoint" | "expected_tier" | "fs_workspace" | "fs_readwrite" | "fs_readonly" | "fs_deny" | "net_posture" | "net_allow" | "req_id"
 //!   value   := bare-string (no & or = chars)
 //!
 //! Semantics:
@@ -62,6 +62,11 @@ const KNOWN_KEYS: &[&str] = &[
     "seq",
     "source",
     "scope",
+    // D-5 `suffix`: the `*.{suffix}` a suffix-scoped prompt decision covers
+    // (`host`/`suffix` and `session`/`session_suffix` alike). Filterable because
+    // for a SESSION wildcard this leaf is the only record of the rule — there is
+    // no learned-file entry to look up afterwards.
+    "suffix",
     "persisted",
     "reason",
     "suppressed",
@@ -631,6 +636,19 @@ mod tests {
         let f = Filter::parse("scope=host").unwrap();
         assert!(f.matches(&leaf(&[("scope", json!("host"))])));
         assert!(!f.matches(&leaf(&[("scope", json!("suffix"))])));
+    }
+
+    /// D-5 `suffix`: the wildcard a suffix-scoped decision covers. Matched like a
+    /// host (`=` is case-insensitive for host-shaped keys), and a leaf without the
+    /// key — every non-prompt leaf — matches nothing, so `suffix=example.com` lists
+    /// exactly the rules that handed that wildcard over.
+    #[test]
+    fn suffix_eq_names_the_wildcard() {
+        let f = Filter::parse("suffix=example.com").unwrap();
+        assert!(f.matches(&leaf(&[("suffix", json!("example.com"))])));
+        assert!(f.matches(&leaf(&[("suffix", json!("Example.com"))])));
+        assert!(!f.matches(&leaf(&[("suffix", json!("evil.com"))])));
+        assert!(!f.matches(&leaf(&[("scope", json!("host"))])));
     }
 
     #[test]
