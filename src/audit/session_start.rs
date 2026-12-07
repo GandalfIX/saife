@@ -572,6 +572,18 @@ impl SessionStart {
         )
     }
 
+    /// Supply the enforced filesystem policy before the leaf is written.
+    ///
+    /// A builder for the same reason [`Self::record_tier`] is one: the facts stay
+    /// private, so no caller can half-fill a leaf. The AppContainer path arms this
+    /// guard before it builds its grant list (a failure there must still leave a
+    /// root), so it hands the list over here rather than at arm time - and the one
+    /// leaf then describes the DACLs the session actually carries.
+    pub fn with_filesystem(mut self, filesystem: FilesystemFacts) -> Self {
+        self.facts.filesystem = Some(filesystem);
+        self
+    }
+
     /// Record the tier the **probe of the exact request** named, before
     /// [`Self::complete`] or [`Self::refuse`] writes it.
     ///

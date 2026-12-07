@@ -214,13 +214,19 @@ pub trait LocalFacade: Send + Sync {
 pub struct LocalReply {
     pub status: &'static str,
     pub body: String,
+    /// The answer the handler reached, for the audit leaf the proxy writes
+    /// (`granted` / `denied` / `unlisted`, or `card`). `None` on a protocol error:
+    /// a malformed request decided nothing, and the chain must not say it did.
+    pub decision: Option<&'static str>,
 }
 
 impl LocalReply {
-    pub fn ok_json(body: String) -> Self {
+    /// A 200 whose body is a policy answer: the decision is what the leaf records.
+    pub fn ok_json_decision(body: String, decision: &'static str) -> Self {
         Self {
             status: "200 OK",
             body,
+            decision: Some(decision),
         }
     }
 
@@ -228,6 +234,7 @@ impl LocalReply {
         Self {
             status: "400 Bad Request",
             body,
+            decision: None,
         }
     }
 
@@ -235,7 +242,17 @@ impl LocalReply {
         Self {
             status: "404 Not Found",
             body,
+            decision: None,
         }
+    }
+
+    /// The status code, for a leaf that records it.
+    pub fn status_code(&self) -> u16 {
+        self.status
+            .split(' ')
+            .next()
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0)
     }
 }
 

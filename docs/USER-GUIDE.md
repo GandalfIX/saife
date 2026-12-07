@@ -807,7 +807,9 @@ There are three answers, and the last two are not the same no:
 `denied` carries a class instead of a path - `credential_store`, `credential_tool`,
 `control_plane`, `policy_deny` - and for a host the reasons are `hard_deny`,
 `network_blocked`, `host_denied`. An `unlisted` host says whether the session would have
-prompted (`would_prompt`) or would have refused outright (`no_grant`). An allow-listed
+a static-rule answer: `no_static_rule`, with a `prompt` field that states whether the
+session would ask the operator, and a `scope` field that says this covers the static
+lists only. An allow-listed
 host answers `granted` with a caveat: the name is allowed, and the proxy still checks the
 address it resolves to.
 
@@ -846,9 +848,10 @@ from its `SESSION_START` leaf:
                    "network":{"posture":"allow_list","allow":["*.crates.io"]}}}]}
 ```
 
-`saife ps --all` lists every session rather than the newest. A leaf that recorded no
-policy (the AppContainer path arms its root before it computes one) yields a session with
-no `capabilities` key at all: not recorded, rather than allowed nothing.
+`saife ps --all` lists every session rather than the newest. Every backend now records
+the filesystem policy on its root, so a `capabilities` key is always present; a chain
+that cannot be read at all is reported as a session with an `error` key rather than
+being dropped, and never as "allowed nothing".
 
 An agent-facing skill and a one-command shim live in
 `contrib/opencode-skill/saife-caps/`; the shim's exit code is the decision (0 granted,

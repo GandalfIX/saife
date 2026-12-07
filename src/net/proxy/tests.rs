@@ -5914,6 +5914,7 @@
         let sid = temp_sid(label);
         let writer = Arc::new(crate::audit::AuditWriter::open(&sid, false).unwrap());
         let ctx = Arc::new(ConnCtx {
+            checks: RefusalBudget::new(),
             token: RunToken::for_tests(TEST_TOKEN),
             deny: Vec::new(),
             allow: vec!["api.example.com".to_string()],
@@ -7668,8 +7669,9 @@
 
     impl crate::plugin::LocalFacade for EchoLocal {
         fn handle(&self, method: &str, origin_form: &str) -> crate::plugin::LocalReply {
-            crate::plugin::LocalReply::ok_json(
+            crate::plugin::LocalReply::ok_json_decision(
                 serde_json::json!({ "method": method, "seen": origin_form }).to_string(),
+                "card",
             )
         }
     }

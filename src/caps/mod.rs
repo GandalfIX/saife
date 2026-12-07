@@ -31,7 +31,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::plugin::{FacadeRegistry, LocalFacade, LocalMount, LocalReply, Operation};
-use crate::profile::FilesystemSlice;
 
 /// The mount label: `http://caps.sandbox.invalid/`.
 pub const MOUNT: &str = "caps";
@@ -132,62 +131,46 @@ pub struct Policy {
     workload_timeout_secs: u32,
 }
 
+/// The vectors a backend actually hands to its enforcement layer.
+///
+/// Built by the backend, from the same values it passes to the launch: the
+/// `MxcFilesystemInput` on one path, the applied `AllowEntry` list on the other.
+/// A re-derivation from the profile was this module's first shape, and it missed
+/// every per-session addition the backends make - the workspace mxc prepends, the
+/// launcher's own directory, `.sandbox/<sid>` and its shims, the ancestor
+/// traverse grants - so the oracle and the `SESSION_START` leaf disagreed about
+/// the same run.
+pub struct Applied {
+    /// The backend's own name, for the card.
+    pub backend: &'static str,
+    /// Paths the workload may write.
+    pub write: Vec<PathBuf>,
+    /// Paths it may read and execute but not write.
+    pub read: Vec<PathBuf>,
+    /// Paths with a deny rule. Classified here; only the builtin classes are ever
+    /// confirmed by [`Policy::verdict`].
+    pub denied: Vec<PathBuf>,
+}
+
 impl Policy {
-    /// Resolve the oracle's view from the same inputs the backend receives.
-    ///
-    /// Built once in `run_inner`, beside `SessionRequest`, so the two backends
-    /// register the same object: a per-backend construction would let the card
-    /// describe a policy the other backend does not apply.
-    pub fn for_session(
-        backend: &'static str,
+    /// Build the oracle's view from the vectors the backend applies.
+    pub fn from_applied(
+        applied: Applied,
         sid: &str,
-        cwd: &Path,
-        fs: &FilesystemSlice,
-        exposed: &[String],
         net: &crate::net::NetworkConfig,
         workload_timeout_secs: u32,
-    ) -> anyhow::Result<Self> {
-        let mut write = fs.allow.clone();
-        // The migration's own asymmetry, stated here instead of left to be
-        // discovered: the mxc backend writes the workspace as a read-write path
-        // for every launch (`filesystem_policy` prepends `cwd`), while the
-        // AppContainer backend grants it only with `--allow-cwd`. An oracle that
-        // reported the profile alone would tell an unpriviliged mxc session it
-        // cannot write the directory it is standing in.
-        if backend == "mxc" && !write.iter().any(|p| p == cwd) {
-            write.push(cwd.to_path_buf());
-        }
-        let read = fs.read_only.clone();
-
-        let mut denies = Vec::new();
-        for deny in crate::profile::credential_denies() {
-            if exposed.iter().any(|label| label.as_str() == deny.label) {
-                continue;
-            }
-            let class = class_of(&deny);
-            denies.push(DenyRule {
-                path: deny.path,
-                class,
-            });
-        }
-        for path in &fs.deny {
-            denies.push(DenyRule {
-                path: path.clone(),
-                class: DenyClass::PolicyDeny,
-            });
-        }
-        let effective = crate::profile::effective_denies(exposed)?;
-        for path in effective
-            .policy
-            .dirs
+    ) -> Self {
+        let denies: Vec<DenyRule> = applied
+            .denied
             .iter()
-            .chain(effective.policy.files.iter())
-        {
-            denies.push(DenyRule {
+            .map(|path| DenyRule {
                 path: path.clone(),
-                class: DenyClass::PolicyDeny,
-            });
-        }
+                class: class_for_path(path),
+            })
+            .collect();
+        let write = applied.write;
+        let read = applied.read;
+        let backend = applied.backend;
 
         let net = match net {
             crate::net::NetworkConfig::Blocked => NetSummary {
@@ -209,7 +192,7 @@ impl Policy {
             },
         };
 
-        Ok(Self {
+        Self {
             sid: sid.to_string(),
             backend,
             write,
@@ -217,7 +200,7 @@ impl Policy {
             denies,
             net,
             workload_timeout_secs,
-        })
+        }
     }
 
     /// Publish the mount on a session's registry.
@@ -248,7 +231,7 @@ impl Policy {
         }
         let (path, query) = origin_form.split_once('?').unwrap_or((origin_form, ""));
         match path {
-            CARD_PATH => LocalReply::ok_json(self.card()),
+            CARD_PATH => LocalReply::ok_json_decision(self.card(), "card"),
             CHECK_PATH => self.check(query),
             _ => LocalReply::not_found(undeclared().to_string()),
         }
@@ -273,7 +256,7 @@ impl Policy {
             let Some(host) = normalize_host(&raw_host) else {
                 return LocalReply::bad_request(error_body("host_invalid", None));
             };
-            return LocalReply::ok_json(self.net_verdict(&host));
+            return self.net_verdict(&host);
         }
         let Some(raw_path) = param("path") else {
             return LocalReply::bad_request(error_body("path_missing", None));
@@ -284,23 +267,52 @@ impl Policy {
         if !path.is_absolute() {
             return LocalReply::bad_request(error_body("path_not_absolute", None));
         }
-        LocalReply::ok_json(self.verdict(path, mode))
+        self.verdict(path, mode)
     }
 
-    fn verdict(&self, path: &Path, mode: Mode) -> String {
+    fn verdict(&self, path: &Path, mode: Mode) -> LocalReply {
         // Deny first. `SetEntriesInAclW` orders DENY_ACCESS ahead of every allow
         // in the DACL, and the mxc policy refuses a deny-vs-path overlap the same
         // way; an oracle that answered "granted" inside a deny would be wrong in
         // the one direction that matters.
         if let Some(rule) = self.matching_deny(path) {
-            return serde_json::json!({
-                "schema": 1,
-                "path": path.display().to_string(),
-                "mode": mode.token(),
-                "decision": "denied",
-                "reason": rule.class.token(),
-            })
-            .to_string();
+            // A builtin credential store is public knowledge, and naming its
+            // class is the one sentence an agent can act on. An OPERATOR or
+            // machine-policy deny is not: answering `denied` would confirm a
+            // guessed path against the operator's own list, so those fall
+            // through to `unlisted` and the caller learns nothing it did not
+            // already assume. The trade is stated in the plan.
+            if rule.class != DenyClass::PolicyDeny {
+                return LocalReply::ok_json_decision(
+                    serde_json::json!({
+                        "schema": 1,
+                        "path": path.display().to_string(),
+                        "mode": mode.token(),
+                        "decision": "denied",
+                        "reason": rule.class.token(),
+                    })
+                    .to_string(),
+                    "denied",
+                );
+            }
+            // An operator deny stops here: it must not fall through to a
+            // covering grant (that would answer `granted` for a path the launch
+            // refuses), and it must not answer `denied` either (that would
+            // confirm a guessed path against the operator's own list). It gets
+            // the same answer an ungranted path gets, and the caller's action -
+            // try once, report - is the same one.
+            return LocalReply::ok_json_decision(
+                serde_json::json!({
+                    "schema": 1,
+                    "path": path.display().to_string(),
+                    "mode": mode.token(),
+                    "decision": "unlisted",
+                    "reason": "no_grant",
+                    "hint": "not granted by this session: try it once, and report the path rather than working around it",
+                })
+                .to_string(),
+                "unlisted",
+            );
         }
         let writable = self
             .write
@@ -321,24 +333,30 @@ impl Policy {
             } else {
                 "granted_read_only"
             };
-            return serde_json::json!({
+            return LocalReply::ok_json_decision(
+                serde_json::json!({
+                    "schema": 1,
+                    "path": path.display().to_string(),
+                    "mode": mode.token(),
+                    "decision": "granted",
+                    "reason": reason,
+                })
+                .to_string(),
+                "granted",
+            );
+        }
+        LocalReply::ok_json_decision(
+            serde_json::json!({
                 "schema": 1,
                 "path": path.display().to_string(),
                 "mode": mode.token(),
-                "decision": "granted",
-                "reason": reason,
+                "decision": "unlisted",
+                "reason": "no_grant",
+                "hint": "not granted by this session: try it once, and report the path rather than working around it",
             })
-            .to_string();
-        }
-        serde_json::json!({
-            "schema": 1,
-            "path": path.display().to_string(),
-            "mode": mode.token(),
-            "decision": "unlisted",
-            "reason": "no_grant",
-            "hint": "not granted by this session: try it once, and report the path rather than working around it",
-        })
-        .to_string()
+            .to_string(),
+            "unlisted",
+        )
     }
 
     /// The egress answer, in the same three values as the filesystem one.
@@ -352,8 +370,16 @@ impl Policy {
     /// would mean resolving, which is a network operation the oracle must not
     /// perform. The `granted` answer therefore carries the caveat instead of a
     /// guess.
-    fn net_verdict(&self, host: &str) -> String {
-        let (decision, reason, note) = if crate::net::matcher::is_hard_denied_host(host) {
+    fn net_verdict(&self, host: &str) -> LocalReply {
+        // The proxy refuses a loopback or unspecified LITERAL before it consults
+        // anything (`G-44`), so this is the one egress decision the oracle can
+        // make exactly: no resolution, no state.
+        let loopback_literal = host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(crate::net::matcher::is_loopback_or_unspecified);
+        let (decision, reason, note) = if loopback_literal {
+            ("denied", "loopback_refused", None)
+        } else if crate::net::matcher::is_hard_denied_host(host) {
             ("denied", "hard_deny", None)
         } else if self.net.blocked {
             ("denied", "network_blocked", None)
@@ -374,18 +400,19 @@ impl Policy {
                 "granted",
                 "allowed",
                 Some(
-                    "name-level only: the proxy also checks the resolved address and refuses \
-                     a name that lands in a private range",
+                    "name-level static rule: the resolved address and a learned deny can still \
+                     refuse it",
                 ),
             )
-        } else if self.net.prompt {
+        } else {
             (
                 "unlisted",
-                "would_prompt",
-                Some("the session would ask the operator; a headless session denies"),
+                "no_static_rule",
+                Some(
+                    "the static policy does not list this host; a learned entry or a prompt \
+                     answer may still admit it - try it once",
+                ),
             )
-        } else {
-            ("unlisted", "no_grant", None)
         };
         let mut body = serde_json::json!({
             "schema": 1,
@@ -393,11 +420,17 @@ impl Policy {
             "mode": "connect",
             "decision": decision,
             "reason": reason,
+            // What this answer covers, in the answer: the static allow/deny
+            // lists. The proxy also consults the learned store and the operator's
+            // standing prompt answers, which change during a session, so an
+            // `unlisted` here is "no rule lists it", never "the session will ask".
+            "scope": "static_rules_only",
+            "prompt": self.net.prompt,
         });
         if let Some(note) = note {
             body["note"] = serde_json::Value::String(note.to_string());
         }
-        body.to_string()
+        LocalReply::ok_json_decision(body.to_string(), decision)
     }
 
     /// The most specific deny that covers `path`.
@@ -466,19 +499,23 @@ fn class_of(deny: &crate::profile::CredentialDeny) -> DenyClass {
 /// must never be exported is the deny LIST, which is what an agent's transcript
 /// would carry out of the machine.
 pub fn deny_class_token(path: &Path) -> &'static str {
-    let matches = |deny: &crate::profile::CredentialDeny| {
-        // Equality, not containment: `path_covers` answers "is this inside
-        // that", and both directions must hold for the two spellings to name
-        // the same object.
-        crate::profile::path_covers(&deny.path, path)
-            && crate::profile::path_covers(path, &deny.path)
+    class_for_path(path).token()
+}
+
+/// The class a deny path belongs to.
+///
+/// Equality, not containment: `path_covers` answers "is this inside that", and
+/// both directions must hold for two spellings to name the same object.
+fn class_for_path(path: &Path) -> DenyClass {
+    let same = |deny: &crate::profile::CredentialDeny| {
+        crate::profile::path_covers(&deny.path, path) && crate::profile::path_covers(path, &deny.path)
     };
     match crate::profile::credential_denies()
         .iter()
-        .find(|deny| matches(deny))
+        .find(|deny| same(deny))
     {
-        Some(deny) => class_of(deny).token(),
-        None => DenyClass::PolicyDeny.token(),
+        Some(deny) => class_of(deny),
+        None => DenyClass::PolicyDeny,
     }
 }
 
@@ -505,6 +542,18 @@ fn normalize_host(raw: &str) -> Option<String> {
     if host.is_empty() || host.contains(['/', '\\', ' ', '@']) {
         return None;
     }
+    // A literal IPv6 address carries colons that are not a port, and a URL spells
+    // it in brackets. Both forms name the same host; neither has an allow-list
+    // entry to match, and both must still reach the loopback refusal.
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        return Some(v6.to_string());
+    }
+    if host.starts_with('[') && host.ends_with(']') {
+        return host[1..host.len() - 1]
+            .parse::<std::net::Ipv6Addr>()
+            .ok()
+            .map(|v6| v6.to_string());
+    }
     let host = match host.rsplit_once(':') {
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
         Some(_) => return None,
@@ -516,10 +565,14 @@ fn normalize_host(raw: &str) -> Option<String> {
     Some(host.trim_end_matches('.').to_ascii_lowercase())
 }
 
+/// A protocol error body: a reason token, and NO `decision`.
+///
+/// A caller that branches on `decision` alone must not read "no rule grants it"
+/// out of a malformed request, so the field is absent here and in
+/// [`error_body`] - by construction, not by a convention the next caller forgets.
 fn undeclared() -> serde_json::Value {
     serde_json::json!({
         "schema": 1,
-        "decision": "unlisted",
         "reason": "capability_operation_not_declared",
     })
 }
@@ -582,17 +635,22 @@ fn hex(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    /// The egress half, as `from_applied` would receive it.
+    fn net(allow: &[&str], deny: &[&str], prompt: bool) -> NetSummary {
+        NetSummary {
+            blocked: false,
+            allow: allow.iter().map(|s| s.to_string()).collect(),
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+            prompt,
+        }
+    }
+
     fn policy(write: &[&str], read: &[&str], denies: &[(&str, DenyClass)]) -> Policy {
-        let fs = FilesystemSlice {
-            allow: write.iter().map(PathBuf::from).collect(),
-            read_only: read.iter().map(PathBuf::from).collect(),
-            deny: Vec::new(),
-        };
         Policy {
             sid: "test-session".to_string(),
             backend: "appcontainer",
-            write: fs.allow,
-            read: fs.read_only,
+            write: write.iter().map(PathBuf::from).collect(),
+            read: read.iter().map(PathBuf::from).collect(),
             denies: denies
                 .iter()
                 .map(|(path, class)| DenyRule {
@@ -671,10 +729,11 @@ mod tests {
             verdict_of(&p, r"C:\work\secret.txt", "read")["reason"],
             "credential_store"
         );
-        assert_eq!(
-            verdict_of(&p, r"C:\work\other.txt", "read")["reason"],
-            "policy_deny"
-        );
+        // An OPERATOR deny answers like any other unlisted path: confirming it
+        // would let a caller test guesses against the operator's own list.
+        let operator = verdict_of(&p, r"C:\work\other.txt", "read");
+        assert_eq!(operator["decision"], "unlisted", "{operator}");
+        assert_eq!(operator["reason"], "no_grant");
     }
 
     #[test]
@@ -773,78 +832,79 @@ mod tests {
     }
 
     #[test]
-    fn mxc_grants_the_workspace_even_with_an_empty_profile() {
-        let fs = FilesystemSlice::default();
-        let net = crate::net::NetworkConfig::Blocked;
-        let mxc = Policy::for_session(
-            "mxc",
-            "sid",
-            Path::new(r"C:\work\repo"),
-            &fs,
-            &[],
-            &net,
-            1800,
-        )
-        .expect("policy");
-        assert!(
-            mxc.write.iter().any(|p| p == Path::new(r"C:\work\repo")),
-            "mxc always writes the workspace: {:?}",
-            mxc.write
-        );
-
-        let appcontainer = Policy::for_session(
-            "appcontainer",
-            "sid",
-            Path::new(r"C:\work\repo"),
-            &fs,
-            &[],
-            &net,
-            1800,
-        )
-        .expect("policy");
-        assert!(
-            !appcontainer
-                .write
+    fn a_policy_built_from_the_applied_vectors_reports_exactly_those() {
+        let applied = Applied {
+            backend: "mxc",
+            // What the backend actually wrote, including the entries a profile
+            // re-derivation used to miss: the workspace it prepends and the
+            // launcher's own directory.
+            write: vec![PathBuf::from(r"C:\work\repo")],
+            read: vec![PathBuf::from(r"C:\toolchain\bin")],
+            denied: vec![crate::profile::credential_denies()
                 .iter()
-                .any(|p| p == Path::new(r"C:\work\repo")),
-            "the AppContainer backend grants the cwd only with --allow-cwd"
+                .find(|deny| deny.label == "ssh")
+                .expect("the ssh deny is a builtin")
+                .path
+                .clone()],
+        };
+        let p = Policy::from_applied(
+            applied,
+            "sid",
+            &crate::net::NetworkConfig::Blocked,
+            1800,
+        );
+        let card: serde_json::Value = serde_json::from_str(&p.answer("GET", "/").body).unwrap();
+        assert_eq!(card["filesystem"]["write"][0], r"C:\work\repo");
+        assert_eq!(card["filesystem"]["read_only"][0], r"C:\toolchain\bin");
+        assert_eq!(card["filesystem"]["denied_classes"][0], "credential_store");
+
+        // The vectors ARE the answer: a path outside them is unlisted even if a
+        // profile in the same run would have granted it.
+        assert!(
+            Policy::from_applied(
+                Applied {
+                    backend: "appcontainer",
+                    write: Vec::new(),
+                    read: Vec::new(),
+                    denied: Vec::new(),
+                },
+                "sid",
+                &crate::net::NetworkConfig::Blocked,
+                1800,
+            )
+            .check(&format!("path={}&mode=write", r"C:\work\repo\a"))
+            .body
+            .contains("unlisted")
         );
     }
 
     #[test]
-    fn an_exposed_credential_is_not_reported_as_denied() {
-        let fs = FilesystemSlice::default();
-        let net = crate::net::NetworkConfig::Blocked;
-        let home = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .expect("USERPROFILE");
-        let cargo = home.join(".cargo");
-        let exposed = vec!["cargo".to_string()];
-        let policy = Policy::for_session(
-            "appcontainer",
-            "sid",
-            &home,
-            &fs,
-            &exposed,
-            &net,
-            1800,
-        )
-        .expect("policy");
-        let rules: Vec<&PathBuf> = policy.denies.iter().map(|r| &r.path).collect();
-        assert!(
-            !rules.contains(&&cargo),
-            "an exposed credential is a grant, not a deny"
+    fn a_deny_class_comes_from_the_path_not_from_the_backend() {
+        // Real entries from this host: a synthetic `C:\Users\u\...` matches no
+        // builtin and would test the fallback only.
+        let builtin = crate::profile::credential_denies();
+        let by_label = |label: &str| {
+            builtin
+                .iter()
+                .find(|deny| deny.label == label)
+                .map(|deny| deny.path.clone())
+                .unwrap_or_else(|| panic!("no builtin deny labelled {label}"))
+        };
+        assert_eq!(deny_class_token(&by_label("ssh")), "credential_store");
+        assert_eq!(deny_class_token(&by_label("saife-local")), "control_plane");
+
+        let tool = builtin
+            .iter()
+            .find(|deny| deny.class == crate::profile::CredentialClass::ToolCredential)
+            .expect("a tool credential exists");
+        assert_eq!(deny_class_token(&tool.path), "credential_tool");
+
+        assert_eq!(
+            deny_class_token(std::path::Path::new(r"C:\work\private")),
+            "policy_deny"
         );
     }
 
-    fn net(allow: &[&str], deny: &[&str], prompt: bool) -> NetSummary {
-        NetSummary {
-            blocked: false,
-            allow: allow.iter().map(|s| s.to_string()).collect(),
-            deny: deny.iter().map(|s| s.to_string()).collect(),
-            prompt,
-        }
-    }
 
     fn host_verdict(policy: &Policy, host: &str) -> serde_json::Value {
         let reply = policy.check(&format!("host={host}&mode=connect"));
@@ -883,18 +943,37 @@ mod tests {
     }
 
     #[test]
-    fn an_unlisted_host_says_whether_the_session_would_prompt() {
+    fn an_unlisted_host_states_the_prompt_setting_without_predicting_it() {
         let mut prompting = policy(&[], &[], &[]);
         prompting.net = net(&[], &[], true);
         let v = host_verdict(&prompting, "example.com");
         assert_eq!(v["decision"], "unlisted");
-        assert_eq!(v["reason"], "would_prompt");
+        // The reason must not claim what the session WILL do: a learned entry or
+        // a standing prompt answer can admit it, and the oracle reads neither.
+        assert_eq!(v["reason"], "no_static_rule");
+        assert_eq!(v["scope"], "static_rules_only");
+        assert_eq!(v["prompt"], true);
 
         let mut headless = policy(&[], &[], &[]);
         headless.net = net(&[], &[], false);
         let v = host_verdict(&headless, "example.com");
         assert_eq!(v["decision"], "unlisted");
-        assert_eq!(v["reason"], "no_grant");
+        assert_eq!(v["reason"], "no_static_rule");
+        assert_eq!(v["prompt"], false);
+    }
+
+    #[test]
+    fn a_loopback_literal_is_refused_like_the_proxy_refuses_it() {
+        let mut p = policy(&[], &[], &[]);
+        // Allow-listed and still refused: the proxy checks the literal first, so
+        // an oracle that honoured the list would answer `granted` for a target
+        // that can never leave the machine.
+        p.net = net(&["*"], &[], true);
+        for literal in ["127.0.0.1", "::1", "0.0.0.0"] {
+            let v = host_verdict(&p, literal);
+            assert_eq!(v["decision"], "denied", "{literal}: {v}");
+            assert_eq!(v["reason"], "loopback_refused", "{literal}");
+        }
     }
 
     #[test]
@@ -921,6 +1000,9 @@ mod tests {
         let missing = p.check("mode=connect");
         assert_eq!(missing.status, "400 Bad Request");
         assert!(missing.body.contains("host_missing"), "{}", missing.body);
+        // A protocol error carries no `decision`: a caller that branches on it
+        // must not read a policy answer out of a malformed request.
+        assert!(!missing.body.contains("\"decision\""), "{}", missing.body);
 
         for bad in ["http://example.com/x", "user@example.com", "a b"] {
             let reply = p.check(&format!("host={bad}&mode=connect"));

@@ -219,6 +219,11 @@ struct ConnCtx {
     /// Per-launch attribution counters (ADR-0004 guardrail 1). Shared with the
     /// handle, so the launch path reads exactly what this listener counted.
     counters: Arc<LaunchCounters>,
+    /// This listener's audit budget for local-mount checks. A check spends no
+    /// capability, so there is no security reason to leave no trace — and every
+    /// reason to bound the trace, because the oracle is the one endpoint a
+    /// workload may call in a loop.
+    checks: RefusalBudget,
     /// This listener's audit budget for credential-less refusals (P1.6(a)).
     no_token: RefusalBudget,
     /// The same budget for a credential that is not this run's (P1.6, blocking
@@ -494,6 +499,53 @@ fn emit_facade(
     if let Some(code) = status {
         e.insert("status".into(), json!(code));
     }
+    writer.append(e)?;
+    Ok(())
+}
+
+/// One line for the checks a listener did NOT record individually.
+///
+/// `suppressed` is the same field the refusal aggregates carry (and the same
+/// window arithmetic), so a reader sums one column across both budgets.
+fn emit_capability_check_suppressed(
+    writer: &AuditWriter,
+    mount: &str,
+    suppressed: u64,
+) -> Result<()> {
+    use serde_json::{Map, json};
+    let mut e = Map::new();
+    e.insert("op".into(), json!("CAPABILITY_CHECK"));
+    e.insert("mount".into(), json!(mount));
+    e.insert("disposition".into(), json!("allow"));
+    e.insert("suppressed".into(), json!(suppressed));
+    writer.append(e)?;
+    Ok(())
+}
+
+/// One line for a request a LOCAL mount answered.
+///
+/// `op` is `CAPABILITY_CHECK` rather than `FACADE`: a relay forwards to a sidecar
+/// and this one never leaves the supervisor, so the two must not be one op in a
+/// chain a reader greps. The budgeted shape is [`RefusalBudget`]'s: a check that
+/// spends no capability still leaves evidence that the oracle was used.
+fn emit_capability_check(
+    writer: &AuditWriter,
+    mount: &str,
+    origin_form: &str,
+    disposition: &str,
+    decision: Option<&str>,
+    status: u16,
+    req_id: Option<u64>,
+) -> Result<()> {
+    use serde_json::{Map, json};
+    let mut e = Map::new();
+    e.insert("op".into(), json!("CAPABILITY_CHECK"));
+    e.insert("mount".into(), json!(mount));
+    e.insert("path".into(), json!(origin_form));
+    e.insert("disposition".into(), json!(disposition));
+    e.insert("reason".into(), json!(decision));
+    e.insert("status".into(), json!(status));
+    e.insert("req_id".into(), json!(req_id));
     writer.append(e)?;
     Ok(())
 }
@@ -1110,6 +1162,11 @@ fn spawn_inner(cfg: ProxyConfig, permit_loopback: bool) -> Result<ProxyHandle> {
         counters: Arc::clone(&counters),
         no_token: RefusalBudget::new(),
         foreign_token: RefusalBudget::new(),
+        // A local mount's requests are answered from memory and spend no
+        // capability, but a workload can ask in a loop: first N get a leaf, the
+        // rest are aggregated. Same budget shape as the refusals, so "was the
+        // oracle used to map the sandbox?" is answerable and bounded.
+        checks: RefusalBudget::new(),
         facade,
     });
 
@@ -3829,6 +3886,29 @@ async fn handle_forward(
                 return Ok(());
             }
             let reply = target.handle(method, fwd.origin_form.as_str());
+            // The audit footprint is budgeted, not per request: a tier-1 answer
+            // for the first few checks, then one aggregate per window when the
+            // rest are refused as `nothing` (the same arithmetic the refusals use,
+            // so a loop costs a chain screen and not a chain).
+            let code = reply.status_code();
+            let disposition = if code < 400 { "allow" } else { "deny" };
+            match ctx.checks.spend() {
+                RefusalLeaf::Individual => {
+                    let _ = emit_capability_check(
+                        &ctx.writer,
+                        "caps",
+                        fwd.origin_form.as_str(),
+                        disposition,
+                        reply.decision,
+                        code,
+                        Some(req_id),
+                    );
+                }
+                RefusalLeaf::Aggregate { suppressed } => {
+                    let _ = emit_capability_check_suppressed(&ctx.writer, "caps", suppressed);
+                }
+                RefusalLeaf::Nothing => {}
+            }
             // Drain a declared body before answering: closing a socket that still
             // holds unread inbound data makes Windows send a RST, and the RST can
             // destroy the tail of THIS response before the client reads it.

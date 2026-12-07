@@ -153,26 +153,14 @@ fn run_appcontainer_session(req: &SessionRequest<'_>) -> Result<i32> {
     // the capability oracle. Without it the registry stays fully closed anyway:
     // an unknown `*.sandbox.invalid` host is `404` whatever the session asks.
     let facade = std::sync::Arc::new(plugin::FacadeRegistry::new());
-    // Only a session that HAS a listener can serve the mount, and this backend
-    // registers the loopback exemption only for a non-blocked run: under
-    // `--block-net` the proxy would bind a port the AppContainer cannot reach.
-    // The mount is therefore absent there, by construction rather than by
-    // forgetfulness (`--backend mxc` serves it in every posture).
-    if let Some(policy) = req.caps.as_ref().filter(|_| !net_cfg.is_blocked()) {
-        // A duplicate mount is impossible here (nothing else registers on this
-        // backend), so this error would mean the code is wrong, not the profile:
-        // refuse by name rather than run a session whose surface is unclear.
-        if let Err(e) = crate::caps::Policy::install(&facade, std::sync::Arc::clone(policy)) {
-            eprintln!("[saife] refused: the capability mount could not be published: {e:#}");
-            return Ok(2);
-        }
-    }
     let proxy = start_session_proxy(
         &net_cfg,
         limits.prompt_timeout_secs,
         sid,
         audit_writer.clone(),
-        facade,
+        // A clone: the registry is filled with the oracle below, after this
+        // backend has built the grant list it answers from.
+        std::sync::Arc::clone(&facade),
         // Unchanged: this backend refuses `--plugin` and `--runner` by name
         // above, so it never has a mount that would need a listener.
         false,
@@ -190,10 +178,67 @@ fn run_appcontainer_session(req: &SessionRequest<'_>) -> Result<i32> {
     // above, so a local connection that reaches it in this window is audited by
     // the proxy thread first, and this leaf then lands at `seq > 0`. The guarantee
     // is one root per run, before the child — not "always seq 0".
-    session_start.complete(proxy_port.map(audit::session_start::LoopbackEndpoint::new))?;
-
-    // Build the full allow-list (Option E per-session dirs + resolved profile entries).
+    // Build the full allow-list (Option E per-session dirs + resolved profile
+    // entries) BEFORE the root leaf is written, so the leaf can state it and the
+    // capability oracle can answer from it. A refusal here still leaves a root:
+    // the guard's `Drop` writes the armed facts.
     let entries = sandbox::build_allowlist_exposed(sid, cwd, fs, exposed)?;
+
+    // The same entries feed the leaf and the oracle: one list, two readers, so
+    // `saife ps --json` and `caps.sandbox.invalid` cannot disagree about a run.
+    let facts = audit::session_start::FilesystemFacts {
+        workspace: Some(cwd.display().to_string()),
+        readwrite: entries
+            .iter()
+            .filter(|entry| entry.grants_write())
+            .map(|entry| entry.win32_path.display().to_string())
+            .collect(),
+        readonly: entries
+            .iter()
+            .filter(|entry| entry.grants_read() && !entry.grants_write())
+            .map(|entry| entry.win32_path.display().to_string())
+            .collect(),
+        deny: entries
+            .iter()
+            .filter(|entry| entry.deny)
+            .map(|entry| entry.win32_path.display().to_string())
+            .collect(),
+    };
+
+    // Only a session that HAS a reachable listener can serve the mount, and this
+    // backend registers the loopback exemption only for a non-blocked run: under
+    // `--block-net` the proxy would bind a port the AppContainer cannot reach.
+    // The mount is therefore absent there, by construction rather than by
+    // forgetfulness (`--backend mxc` serves it in every posture).
+    if !req.no_capabilities && !net_cfg.is_blocked() {
+        let applied = crate::caps::Applied {
+            backend: "appcontainer",
+            write: facts
+                .readwrite
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            read: facts.readonly.iter().map(std::path::PathBuf::from).collect(),
+            denied: facts.deny.iter().map(std::path::PathBuf::from).collect(),
+        };
+        let policy = std::sync::Arc::new(crate::caps::Policy::from_applied(
+            applied,
+            sid,
+            net_cfg_resolved,
+            limits.workload_timeout_secs,
+        ));
+        // A duplicate mount is impossible here (nothing else registers on this
+        // backend), so this error would mean the code is wrong, not the profile:
+        // refuse by name rather than run a session whose surface is unclear.
+        if let Err(e) = crate::caps::Policy::install(&facade, policy) {
+            eprintln!("[saife] refused: the capability mount could not be published: {e:#}");
+            return Ok(crate::backend::EXIT_REFUSED);
+        }
+    }
+
+    session_start
+        .with_filesystem(facts)
+        .complete(proxy_port.map(audit::session_start::LoopbackEndpoint::new))?;
 
     // Fail-close (decision 2026-11-10): a DENY ACE that could not be applied
     // means the session would run with MORE access than the profile allows —

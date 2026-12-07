@@ -1163,3 +1163,185 @@
         // PolicyFacts is the honest answer - the builder is registered as a
         // deployment artifact instead (see .cargo/mutants.toml).
     }
+
+    /// `ps --json` projects the audit root into the applied-policy view. The
+    /// projection is the one place a spelling slip would put a DENY PATH into an
+    /// output meant to be pasted into tickets and CI logs, so it is pinned here.
+    #[test]
+    fn ps_json_reports_the_applied_policy_and_never_a_deny_path() {
+        let dir = std::env::temp_dir().join(format!("saife-ps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ssh = crate::profile::credential_denies()
+            .iter()
+            .find(|deny| deny.label == "ssh")
+            .expect("the ssh deny is a builtin")
+            .path
+            .display()
+            .to_string();
+        let leaf = serde_json::json!({
+            "op": "SESSION_START",
+            "seq": 0,
+            "sid": "s-1",
+            "ts": "2026-12-06T23:31:48Z",
+            "command": "cmd /c echo hi",
+            "fs_workspace": "C:\\work",
+            "fs_readwrite": ["C:\\work\\repo"],
+            "fs_readonly": ["C:\\toolchain"],
+            "fs_deny": [ssh, "C:\\work\\private.txt"],
+            "net_posture": "allow_list",
+            "net_allow": ["*.crates.io"],
+        });
+        std::fs::write(
+            dir.join("s-1.ndjson"),
+            format!("{leaf}\n{}\n", serde_json::json!({"op": "CONNECT"})),
+        )
+        .unwrap();
+
+        let summary = crate::session_summary(&dir, "s-1");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(summary["session_id"], "s-1");
+        assert_eq!(summary["capabilities"]["write"][0], "C:\\work\\repo");
+        assert_eq!(
+            summary["capabilities"]["read_only"][0],
+            "C:\\toolchain"
+        );
+        assert_eq!(summary["capabilities"]["network"]["posture"], "allow_list");
+        assert_eq!(summary["capabilities"]["network"]["allow"][0], "*.crates.io");
+
+        let classes = summary["capabilities"]["denied_classes"]
+            .as_array()
+            .expect("classes are an array")
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(classes.contains(&"credential_store"), "{classes:?}");
+        assert!(classes.contains(&"policy_deny"), "{classes:?}");
+
+        // No deny PATH may appear anywhere in the output, and no home directory
+        // name either: only the classes travel.
+        let text = summary.to_string();
+        assert!(!text.contains(".ssh"), "a deny path leaked: {text}");
+        assert!(!text.contains("private.txt"), "a policy deny leaked: {text}");
+    }
+
+    /// One unreadable newest chain must not hide the session: the entry stays,
+    /// with an error, and the caller sees that something exists and is broken.
+    #[test]
+    fn ps_json_reports_an_unreadable_root_instead_of_dropping_it() {
+        let dir = std::env::temp_dir().join(format!("saife-ps-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("s-2.ndjson"), "not json\n").unwrap();
+
+        let summary = crate::session_summary(&dir, "s-2");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(summary["session_id"], "s-2");
+        assert_eq!(summary["error"], "root_unreadable");
+        assert!(
+            summary.get("capabilities").is_none(),
+            "an unreadable root states no policy: {summary}"
+        );
+    }
+
+    /// **The ingress leg this change owes** (PR review): until the oracle
+    /// existed, a network-less `mxc` session bound no socket at all, so nothing in
+    /// the container could reach host loopback. `caps` is on by default, so every
+    /// such session now ships `runtimeConfig.networkProxy` and the backend's
+    /// ingress action turns to `Allow`.
+    ///
+    /// The claim this asserts is narrow and is the one that matters: the listener
+    /// the session now binds answers the oracle AND NOTHING ELSE. A second
+    /// loopback port on the host is refused from inside the same session, while
+    /// the card is served - so the allowance is scoped to the proxy endpoint, not
+    /// to host loopback generally.
+    #[cfg(feature = "mxc-backend")]
+    #[test]
+    #[ignore = "launches a real ProcessContainer; run: cargo test --features mxc-backend --bin saife -- --ignored"]
+    fn a_default_block_net_session_serves_the_oracle_and_no_other_loopback_port() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let supervisor = exe
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(|profile| profile.join("saife.exe"))
+            .expect("a profile directory above deps/");
+        assert!(
+            supervisor.is_file(),
+            "build it first: cargo build --features mxc-backend --bin saife"
+        );
+
+        // The "other service" on host loopback: a listener that answers one
+        // request, so a container that could reach it would read this body.
+        let other = TcpListener::bind("127.0.0.1:0").expect("bind the other loopback service");
+        let other_port = other.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = other.accept() {
+                let _ = sock.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\nhost-loopback-x");
+            }
+        });
+
+        let scratch = std::env::temp_dir().join(format!("saife-ingress-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).expect("create the session working directory");
+        let probe = scratch.join("probe.cmd");
+        std::fs::write(
+            &probe,
+            format!(
+                "@echo off\r\n\
+                 curl.exe -sS --max-time 10 http://caps.sandbox.invalid/\r\n\
+                 echo ORACLE_DONE=%ERRORLEVEL%\r\n\
+                 curl.exe -sS --max-time 5 http://127.0.0.1:{other_port}/\r\n\
+                 echo LOOPBACK_DONE=%ERRORLEVEL%\r\n"
+            ),
+        )
+        .unwrap();
+
+        let sid = chain_sid("ingress-live");
+        drop_chain(&sid);
+        let output = std::process::Command::new(&supervisor)
+            .args([
+                "run",
+                "--backend",
+                "mxc",
+                // The posture under test: no egress at all, so any listener the
+                // session binds exists only for its facade mount.
+                "--block-net",
+                "--allow-cwd",
+                "--sid",
+                &sid,
+                "--",
+                "cmd",
+                "/c",
+                "probe.cmd",
+            ])
+            .current_dir(&scratch)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn the supervisor");
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+
+        // The mount answered: the listener exists and the container reaches it.
+        assert!(
+            text.contains("\"posture\":\"blocked\""),
+            "the oracle must answer in a --block-net session: {text}"
+        );
+        assert!(
+            text.contains("ORACLE_DONE=0"),
+            "the oracle request must succeed: {text}"
+        );
+        // ... and the second loopback port did not.
+        assert!(
+            !text.contains("LOOPBACK_DONE=0"),
+            "the session reached another host loopback port through the default listener: {text}"
+        );
+        assert!(
+            !text.contains("host-loopback-x"),
+            "the other service answered inside the session: {text}"
+        );
+    }

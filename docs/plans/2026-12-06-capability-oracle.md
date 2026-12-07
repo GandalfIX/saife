@@ -184,7 +184,9 @@ view share one serializer, or they drift.
 - A `--block-net` session still answers both operations.
 - An `appcontainer` session answers `404` (mount not registered), and the skill's rule 4
   covers it.
-- The audit chain has exactly one `capabilities_mount` leaf after twenty checks.
+- The audit chain has no `capabilities_mount` leaf: §11.4 records the decision that a
+  check writes a budgeted `CAPABILITY_CHECK` leaf instead (first eight, then one aggregate
+  per window), and that the session's root states the mount is live.
 
 ## 9. Risks
 
@@ -257,4 +259,29 @@ Test evidence at this point: 1045 unit tests green, `clippy --all-targets` clean
    query, and an operator who wants no surface at all should not have to trust that
    it is read-only. It removes the mount and, with it, the listener a blocked
    session would otherwise bind.
+
+## 12. The review round
+
+Fifteen findings on the pull request, all upheld and all closed here. The four that
+changed behaviour rather than wording:
+
+1. **The egress answer is static-only and says so.** `unlisted` carries
+   `reason: no_static_rule`, `scope: static_rules_only` and the `prompt` setting; a
+   loopback literal answers `denied / loopback_refused`. The proxy's learned store and
+   standing prompt answers are NOT consulted, and the answer no longer pretends they are.
+2. **The policy is built from the applied vectors** (`caps::Applied`), one per backend:
+   `MxcFilesystemInput` on one path, the applied `AllowEntry` list on the other. The
+   AppContainer leaf records the same list (`with_filesystem`), so `ps` and the oracle
+   read one set.
+3. **Operator denies are not confirmed.** Only builtin classes answer `denied`; an
+   operator or machine-policy deny answers `unlisted`, and never falls through to a
+   covering grant.
+4. **Checks are budgeted** (`CAPABILITY_CHECK` leaves, `RefusalBudget`), so the chain can
+   answer "was the oracle used to map the sandbox" without an unbounded write path.
+
+The ingress question needed a measurement rather than a fix: the mount made the T6.1
+listener the default for `--block-net` sessions. A live leg now asserts that the listener
+answers the oracle and that a second host-loopback port is still refused
+(`a_default_block_net_session_serves_the_oracle_and_no_other_loopback_port`, `#[ignore]`
+like the other container tests). It passes on this host.
 

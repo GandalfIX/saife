@@ -27,11 +27,32 @@ minor release may break the profile schema; the error message names the fix.
   from the audit chain alone.
 - **`saife ps --json` shows what each session was given**, read from that leaf: write and
   read-only roots, denied classes, network posture. `saife ps --all` lists every session rather
-  than the newest. A leaf with no recorded policy yields a session with no `capabilities` key -
-  "not recorded", never "allowed nothing". The long-standing `running` field is gone: nothing
-  measured it and it always said `false`.
+  than the newest. A chain whose root cannot be read is reported as a session with an `error` key
+  rather than dropped, never as "allowed nothing". The long-standing `running` field is gone:
+  nothing measured it and it always said `false`.
 
 ### Changed
+
+- **The oracle answers from the vectors each backend applies, not from the profile.** A
+  profile re-derivation missed the workspace `mxc` prepends, the launcher's own read-only
+  directory, `.sandbox/<sid>` and its shims, and the ancestor traverse grants - so the
+  oracle and the session's `SESSION_START` leaf disagreed about the same run. `caps::Applied`
+  is now built by the backend from the same value it hands its launch, and the AppContainer
+  path records the filesystem policy on its root for the first time (`with_filesystem`).
+- **A host answer says what it covers.** `unlisted` now carries `reason: no_static_rule`,
+  `scope: static_rules_only` and the session's `prompt` setting, instead of the
+  `would_prompt` prediction that a learned entry or a standing answer could falsify. A
+  loopback literal (`127.0.0.1`, `::1`) is `denied / loopback_refused`, mirroring the
+  proxy's first rung.
+- **An operator or machine-policy deny is not confirmed.** Only the builtin credential
+  classes answer `denied`; a deny the operator or a policy wrote answers like any other
+  ungranted path, so the endpoint cannot be used to test guesses against that list.
+- **Checks are audited within a budget.** The first eight `GET /check` requests per
+  listener write a `CAPABILITY_CHECK` leaf (mount, path, disposition, decision, status);
+  past that, one aggregate leaf per window carries `suppressed`, the same arithmetic the
+  refusal budget uses. "Was the oracle used to map the sandbox?" is now answerable, and a
+  loop cannot flood the chain. `status` is filterable (`status=404`) - it was written
+  since P4.1 and never registered.
 
 - **The test suite no longer listens on a non-loopback address.** The forward-path fixtures served
   their stand-in origin on the host's LAN address, and Windows Firewall asks once per executable

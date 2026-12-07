@@ -55,12 +55,17 @@ GET http://caps.sandbox.invalid/check?host=crates.io&mode=connect
 | `denied` | `network_blocked` | the session has no network at all |
 | `denied` | `host_denied` | `network.denyDomain` (or `--deny-domain`) names it |
 | `denied` | `hard_deny` | a name Windows will not let a sandbox dial (metadata endpoints) |
-| `unlisted` | `would_prompt` | no rule; the session would ask the operator |
-| `unlisted` | `no_grant` | no rule, and prompting is off |
+| `unlisted` | `no_static_rule` | no static rule lists it (see `scope` and `prompt`) |
 
 `granted` is a name-level answer. The proxy refuses an allow-listed name that resolves
 into a private range, so a connect can still fail; the oracle does not resolve, because
 resolving would be a network operation and a leak.
+
+Every host answer carries `scope: "static_rules_only"` and the session's `prompt`
+setting. The proxy also consults the learned store and the operator's standing prompt
+answers, which change during a session, so `no_static_rule` means "no list names it" -
+never "the session will ask you". `127.0.0.1` and other loopback literals are the one
+egress decision that is exact: the proxy refuses them before any list, and so does this.
 
 Malformed questions answer `400` with `path_missing`, `host_missing`, `host_invalid`,
 `mode_invalid` or `path_not_absolute`.
@@ -121,8 +126,11 @@ The mount lives in the supervisor's proxy, so it needs a listener:
 
 ## The shim
 
-`saife-caps.ps1` is the one-command form. It reads `$env:HTTP_PROXY`, so it holds no
-credential: the supervisor injects `X-Facade-Token` when it relays the request.
+`saife-caps.ps1` is the one-command form. It holds no credential of its own: the
+`HTTP_PROXY` value already carries the session's run token, and that is what the proxy's
+`Proxy-Authorization` gate checks before the request reaches the handler. (`X-Facade-Token`
+is the RELAY path's credential - the header the supervisor mints when it forwards to a
+sidecar. A local mount has no sidecar and no token of its own, so nothing sends it here.)
 
 ```
 saife-caps                          # the card

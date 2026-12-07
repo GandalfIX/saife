@@ -168,14 +168,16 @@ fn ps_cmd(all: bool, json: bool) -> i32 {
     if json {
         let sessions: Vec<serde_json::Value> = shown
             .iter()
-            .filter_map(|(_, sid)| session_summary(&dir, sid))
+            .map(|(_, sid)| session_summary(&dir, sid))
             .collect();
-        // `session_id` stays the newest id (the contract `saife ps --json` has
-        // always had); `sessions` is the applied-policy view beside it.
-        let newest = sessions
+        // `session_id` comes from the DIRECTORY entry, never from the survivors:
+        // one unreadable newest chain (a killed run, a truncated line) must not
+        // make an older session look current, and it must not make the answer
+        // `null` while a session exists. Such a session still appears, with an
+        // `error` key - a reader can see that something is there and is broken.
+        let newest = shown
             .first()
-            .and_then(|s| s.get("session_id"))
-            .cloned()
+            .map(|(_, sid)| serde_json::Value::String(sid.clone()))
             .unwrap_or(serde_json::Value::Null);
         let _ = writeln!(
             std::io::stdout(),
@@ -204,17 +206,26 @@ fn ps_cmd(all: bool, json: bool) -> i32 {
 /// its policy (the AppContainer path arms its root first), so the `capabilities`
 /// key is ABSENT there rather than empty: "not recorded" and "allowed nothing"
 /// must stay distinguishable.
-fn session_summary(dir: &std::path::Path, sid: &str) -> Option<serde_json::Value> {
+pub(crate) fn session_summary(dir: &std::path::Path, sid: &str) -> serde_json::Value {
     use std::io::BufRead;
+    let unreadable = |reason: &str| {
+        serde_json::json!({ "session_id": sid, "error": reason })
+    };
     let path = dir.join(format!("{sid}.ndjson"));
-    let file = std::fs::File::open(path).ok()?;
+    let Ok(file) = std::fs::File::open(path) else {
+        return unreadable("root_unreadable");
+    };
     // Only the root leaf is wanted, and it is the first line: a long session's
     // chain is thousands of leaves, and this command must not read them.
     let mut first = String::new();
-    std::io::BufReader::new(file).read_line(&mut first).ok()?;
-    let leaf: serde_json::Value = serde_json::from_str(first.trim()).ok()?;
+    if std::io::BufReader::new(file).read_line(&mut first).is_err() {
+        return unreadable("root_unreadable");
+    }
+    let Ok(leaf) = serde_json::from_str::<serde_json::Value>(first.trim()) else {
+        return unreadable("root_unreadable");
+    };
     if leaf.get("op").and_then(|op| op.as_str()) != Some(audit::session_start::OP_SESSION_START) {
-        return None;
+        return unreadable("root_not_session_start");
     }
 
     let mut entry = serde_json::json!({
@@ -261,7 +272,7 @@ fn session_summary(dir: &std::path::Path, sid: &str) -> Option<serde_json::Value
     if !capabilities.is_empty() {
         entry["capabilities"] = serde_json::Value::Object(capabilities);
     }
-    Some(entry)
+    entry
 }
 
 fn audit_cmd(action: cli::AuditAction) -> i32 {
@@ -1121,38 +1132,6 @@ fn run_inner(
     // disagree about what the operator asked for, and the dispatch is the only
     // arm a feature state decides. `--backend mxc` in a binary without the
     // feature is the router's refusal restated (fail closed, never a fallback).
-    // The capability oracle's view of this session: built HERE, once, from the
-    // same resolved inputs both backends enforce. A mount that resolved its own
-    // copy would describe a policy the session does not apply, and the oracle's
-    // whole value is that its answer matches the sockets and DACLs around it.
-    //
-    // A failure is NOT fatal: the oracle is an aid, never an enforcement input,
-    // so a session whose card cannot be resolved still runs - with the mount
-    // absent and one line saying why. Every other consumer of these inputs
-    // (`effective_denies` in particular) refuses the session on the same error,
-    // so in practice this branch is unreachable.
-    let caps = match no_capabilities {
-        true => None,
-        false => match caps::Policy::for_session(
-        match backend {
-            cli::Backend::Mxc => "mxc",
-            cli::Backend::AppContainer => "appcontainer",
-        },
-        &sid,
-        &cwd,
-        &fs,
-        exposed,
-        &net_cfg_resolved,
-        limits.workload_timeout_secs,
-    ) {
-            Ok(policy) => Some(std::sync::Arc::new(policy)),
-            Err(e) => {
-                eprintln!("[saife] capabilities_mount_unavailable: {e:#}");
-                None
-            }
-        }
-    };
-
     let req = backend::SessionRequest {
         sid: &sid,
         cwd: &cwd,
@@ -1169,7 +1148,7 @@ fn run_inner(
         enable_runner,
         allow_host_loopback,
         allow_lan,
-        caps,
+        no_capabilities,
         cmd,
     };
     backend::select(backend)?.run(&req)

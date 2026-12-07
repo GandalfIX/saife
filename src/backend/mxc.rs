@@ -34,7 +34,7 @@ impl ContainmentBackend for MxcBackend {
             req.enable_runner,
             req.allow_host_loopback,
             req.allow_lan,
-            req.caps.as_ref(),
+            req.no_capabilities,
             req.cmd,
         )
     }
@@ -159,9 +159,8 @@ fn run_mxc_session(
     allow_host_loopback: bool,
     // M9: `--allow-lan`, threaded to the listener this path starts.
     allow_lan: bool,
-    // The capability oracle's mount, resolved beside `fs` by the crate root so
-    // both backends publish the same card. `None` means it could not be resolved.
-    caps: Option<&std::sync::Arc<crate::caps::Policy>>,
+    // `--no-capabilities`: publish no oracle mount for this session.
+    no_capabilities: bool,
     cmd: &[String],
 ) -> Result<i32> {
     // Decision 7: `--print-sid` yields the id and returns, exactly as the
@@ -276,11 +275,40 @@ fn run_mxc_session(
     // declared the same mount must be refused by `facade_mount_taken` rather than
     // take the name over, because this is the mount an agent asks about its own
     // limits and the answer must be the supervisor's.
-    if let Some(policy) = caps
-        && let Err(e) = crate::caps::Policy::install(&facade, std::sync::Arc::clone(policy))
-    {
-        eprintln!("[saife] refused: the capability mount could not be published: {e:#}");
-        return Ok(EXIT_REFUSED);
+    //
+    // It is built from the SAME `MxcFilesystemInput` this request hands the
+    // container, so the card cannot describe a policy the launch does not apply -
+    // the workspace this backend prepends and the launcher's own read-only grant
+    // are in it, and a profile re-derivation missed both.
+    if !no_capabilities {
+        let applied = crate::caps::Applied {
+            backend: "mxc",
+            write: filesystem
+                .readwrite_paths
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            read: filesystem
+                .readonly_paths
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            denied: filesystem
+                .denied_paths
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+        };
+        let policy = std::sync::Arc::new(crate::caps::Policy::from_applied(
+            applied,
+            sid,
+            net_cfg,
+            limits.workload_timeout_secs,
+        ));
+        if let Err(e) = crate::caps::Policy::install(&facade, policy) {
+            eprintln!("[saife] refused: the capability mount could not be published: {e:#}");
+            return Ok(EXIT_REFUSED);
+        }
     }
     let proxy = start_session_proxy(
         net_cfg,
@@ -293,7 +321,7 @@ fn run_mxc_session(
         // and a blocked session's listener carries the `blocked` posture, so this
         // buys the mount without buying an origin (T6.1, the same trade `--plugin`
         // and `--runner` already make).
-        enable_runner || !plugins.is_empty() || caps.is_some(),
+        enable_runner || !plugins.is_empty() || !no_capabilities,
         allow_lan,
     )?;
     let proxy_port = proxy.as_ref().map(|(handle, _)| handle.port);

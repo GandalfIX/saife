@@ -57,9 +57,10 @@ directories. That is why a read there can work without a grant.
 
 A host answer reads the same way: `granted` means an allow-list entry covers the name.
 It is a NAME-level answer; the proxy still checks the address the name resolves to, so a
-`granted` host can still be refused at connect time. `unlisted` says either
-`would_prompt` (the session would ask the operator, and a headless session denies) or
-`no_grant`.
+`granted` host can still be refused at connect time. `unlisted` says `no_static_rule`,
+and the `prompt` field tells you whether the session would ask the operator for an
+unlisted host. A learned decision or an answer the operator already gave can still admit
+it, which is why the action on `unlisted` is "try once", not "give up".
 
 Exit codes, if you would rather branch than parse:
 

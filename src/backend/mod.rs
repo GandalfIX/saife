@@ -99,12 +99,12 @@ pub struct SessionRequest<'a> {
     pub allow_host_loopback: bool,
     /// `--allow-lan`.
     pub allow_lan: bool,
-    /// The capability oracle's view, resolved once beside the rest of the request.
+    /// `--no-capabilities`: do not publish the oracle mount for this session.
     ///
-    /// `None` when it could not be resolved: the session then runs WITHOUT the
-    /// mount and prints why. The oracle is an aid, never an enforcement input, so
-    /// its absence must not decide whether the workload runs.
-    pub caps: Option<std::sync::Arc<crate::caps::Policy>>,
+    /// A flag rather than a prebuilt policy: each backend builds the policy from
+    /// the vectors it actually applies (see `caps::Applied`), so the two cannot
+    /// drift from their own launch.
+    pub no_capabilities: bool,
     /// The workload, verbatim: `argv[0]` is the program, the rest are its words.
     pub cmd: &'a [String],
 }
