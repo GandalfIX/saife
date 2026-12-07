@@ -564,12 +564,13 @@ pub type DialogFn =
 /// Suffix hint for the `*.{suffix}` buttons ([G-43]): the host with its
 /// leftmost label removed when it has ≥3 dot-separated labels, else the
 /// host itself. IP literals (v4/v6, optionally `[bracketed]`) are never
-/// generalized. Trailing dots are trimmed (the hint appears inside a
-/// button label). The caller's case is preserved — the learned store and
-/// matcher lowercase at their own boundary.
+/// generalized — they get no suffix buttons at all
+/// ([`dialog_button_ids`]). Trailing dots are trimmed (the hint appears
+/// inside a button label). The caller's case is preserved — the learned
+/// store and matcher lowercase at their own boundary.
 pub fn compute_suffix_hint(host: &str) -> String {
     let h = strip_brackets(host.trim()).trim_end_matches('.');
-    if h.parse::<IpAddr>().is_ok() {
+    if is_ip_literal_host(h) {
         return h.to_string();
     }
     let labels: Vec<&str> = h.split('.').collect();
@@ -578,6 +579,21 @@ pub fn compute_suffix_hint(host: &str) -> String {
     } else {
         h.to_string()
     }
+}
+
+/// Is `host` an address literal (v4 or v6, optionally `[bracketed]`, trailing dot
+/// ignored)?
+///
+/// An address has no suffix above it: `*.203.0.113.7` matches nothing beyond the
+/// address itself, so offering the wildcard scope for one would promise a rule
+/// the store cannot keep. The dialog therefore drops its four `*.{suffix}`
+/// buttons for an IP ([`dialog_button_ids`]), and the suffix hint is the address
+/// unchanged.
+pub fn is_ip_literal_host(host: &str) -> bool {
+    strip_brackets(host.trim())
+        .trim_end_matches('.')
+        .parse::<IpAddr>()
+        .is_ok()
 }
 
 /// Loopback predicate (D-1 pipeline step 2, [G-44]): `localhost`
@@ -711,6 +727,62 @@ fn deny_once() -> PromptResult {
     }
 }
 
+/// The dialog's buttons, in display order, for `host`.
+///
+/// The four `*.{suffix}` buttons are the conditional ones: an address literal gets
+/// none of them. `*.203.0.113.7` can only ever match the address it came from, so
+/// the label would promise a wildcard rule the store cannot keep, and for IPv6 the
+/// label (`*.2001:db8::1`) is not even a hostname form. Everything else — the
+/// once, this-host, and explain-more buttons — is offered for every host.
+fn dialog_button_ids(host: &str) -> Vec<i32> {
+    let suffix_offered = !is_ip_literal_host(host);
+    let mut ids = Vec::with_capacity(if suffix_offered { 11 } else { 7 });
+    ids.push(ID_ALLOW_ONCE);
+    // "For this session" is the middle ground the once/permanent pair was missing:
+    // it stops the prompting without writing a rule that outlives the session.
+    ids.push(ID_ALLOW_SESSION);
+    if suffix_offered {
+        ids.push(ID_ALLOW_SESSION_SUFFIX);
+    }
+    ids.push(ID_ALLOW_PERM_HOST);
+    if suffix_offered {
+        ids.push(ID_ALLOW_PERM_SUFFIX);
+    }
+    ids.push(ID_DENY_ONCE);
+    ids.push(ID_DENY_SESSION);
+    if suffix_offered {
+        ids.push(ID_DENY_SESSION_SUFFIX);
+    }
+    ids.push(ID_DENY_PERM_HOST);
+    if suffix_offered {
+        ids.push(ID_DENY_PERM_SUFFIX);
+    }
+    ids.push(ID_EXPLAIN_MORE);
+    ids
+}
+
+/// The label for one button ([G-3, G-43]). The suffix hint appears in the label
+/// itself so the user sees exactly what a `*.{suffix}` decision covers; the
+/// caller passes it display-safed.
+fn button_label(id: i32, suffix_hint: &str) -> String {
+    match id {
+        ID_ALLOW_ONCE => "Allow once".to_string(),
+        ID_ALLOW_SESSION => "Allow for this session (this host)".to_string(),
+        ID_ALLOW_SESSION_SUFFIX => format!("Allow for this session (*.{suffix_hint})"),
+        ID_ALLOW_PERM_HOST => "Allow permanently (this host)".to_string(),
+        ID_ALLOW_PERM_SUFFIX => format!("Allow permanently (*.{suffix_hint})"),
+        ID_DENY_ONCE => "Deny once".to_string(),
+        ID_DENY_SESSION => "Deny for this session (this host)".to_string(),
+        ID_DENY_SESSION_SUFFIX => format!("Deny for this session (*.{suffix_hint})"),
+        ID_DENY_PERM_HOST => "Deny permanently (this host)".to_string(),
+        ID_DENY_PERM_SUFFIX => format!("Deny permanently (*.{suffix_hint})"),
+        ID_EXPLAIN_MORE => "Explain more".to_string(),
+        // `dialog_button_ids` emits nothing else. A command link with no text
+        // would be an unclickable row, so fall back to the default button's label.
+        _ => "Deny once".to_string(),
+    }
+}
+
 /// Show the native task dialog and block until the user decides
 /// ([G-3, G-17, G-37, G-43]). Runs on a `tokio::task::spawn_blocking`
 /// thread owned by the coordinator; `TaskDialogIndirect` wants COM
@@ -778,71 +850,21 @@ fn run_task_dialog(
     // suffix hint is host-derived, so it is display-safed too ([review
     // A4]: button labels are user-visible).
     let suffix_hint = display_safe(suffix_hint);
-    let label_allow_once = HSTRING::from("Allow once");
-    // "For this session" is the middle ground the once/permanent pair was missing:
-    // it stops the prompting without writing a rule that outlives the session. It
-    // comes in the same two scopes as the permanent pair — this host and
-    // *.{suffix} — because a run that touches ten subdomains of one domain should
-    // not need two permanent rules or ten clicks.
-    let label_allow_session = HSTRING::from("Allow for this session (this host)");
-    let label_allow_session_suffix =
-        HSTRING::from(format!("Allow for this session (*.{suffix_hint})"));
-    let label_allow_host = HSTRING::from("Allow permanently (this host)");
-    let label_allow_suffix = HSTRING::from(format!("Allow permanently (*.{suffix_hint})"));
-    let label_deny_once = HSTRING::from("Deny once");
-    let label_deny_session = HSTRING::from("Deny for this session (this host)");
-    let label_deny_session_suffix =
-        HSTRING::from(format!("Deny for this session (*.{suffix_hint})"));
-    let label_deny_host = HSTRING::from("Deny permanently (this host)");
-    let label_deny_suffix = HSTRING::from(format!("Deny permanently (*.{suffix_hint})"));
-    let label_explain_more = HSTRING::from("Explain more");
-
-    let buttons = [
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_ALLOW_ONCE,
-            pszButtonText: PCWSTR(label_allow_once.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_ALLOW_SESSION,
-            pszButtonText: PCWSTR(label_allow_session.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_ALLOW_SESSION_SUFFIX,
-            pszButtonText: PCWSTR(label_allow_session_suffix.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_ALLOW_PERM_HOST,
-            pszButtonText: PCWSTR(label_allow_host.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_ALLOW_PERM_SUFFIX,
-            pszButtonText: PCWSTR(label_allow_suffix.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_DENY_ONCE,
-            pszButtonText: PCWSTR(label_deny_once.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_DENY_SESSION,
-            pszButtonText: PCWSTR(label_deny_session.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_DENY_SESSION_SUFFIX,
-            pszButtonText: PCWSTR(label_deny_session_suffix.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_DENY_PERM_HOST,
-            pszButtonText: PCWSTR(label_deny_host.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_DENY_PERM_SUFFIX,
-            pszButtonText: PCWSTR(label_deny_suffix.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ID_EXPLAIN_MORE,
-            pszButtonText: PCWSTR(label_explain_more.as_ptr()),
-        },
-    ];
+    let button_ids = dialog_button_ids(&host);
+    // Labels before buttons: `TASKDIALOG_BUTTON` holds a pointer into an
+    // `HSTRING`'s buffer, so both vectors must outlive the dialog call.
+    let labels: Vec<HSTRING> = button_ids
+        .iter()
+        .map(|&id| HSTRING::from(button_label(id, &suffix_hint)))
+        .collect();
+    let buttons: Vec<TASKDIALOG_BUTTON> = button_ids
+        .iter()
+        .zip(&labels)
+        .map(|(&id, label)| TASKDIALOG_BUTTON {
+            nButtonID: id,
+            pszButtonText: PCWSTR(label.as_ptr()),
+        })
+        .collect();
 
     let title = HSTRING::from("sandbox: network access");
     let main_instruction = HSTRING::from("The sandboxed process wants to reach:");
@@ -854,9 +876,9 @@ fn run_task_dialog(
         // literal without naming the anonymous union types.
         let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
         config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
-        // Command links fit the eleven long labels; no TDF_NO_FOCUS → the
-        // dialog is foreground-activated and grabs input focus ([G-37]);
-        // SIZE_TO_CONTENT fits the rows without scrolling;
+        // Command links fit the labels (eleven, or seven for an address literal);
+        // no TDF_NO_FOCUS → the dialog is foreground-activated and grabs input
+        // focus ([G-37]); SIZE_TO_CONTENT fits the rows without scrolling;
         // ALLOW_DIALOG_CANCELLATION gives X/Esc → IDCANCEL ([G-3, G-43]).
         config.dwFlags =
             TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
@@ -2233,6 +2255,106 @@ mod tests {
     fn suffix_ipv6_literal_unchanged() {
         assert_eq!(compute_suffix_hint("::1"), "::1");
         assert_eq!(compute_suffix_hint("2001:db8::1"), "2001:db8::1");
+    }
+
+    #[test]
+    fn address_literal_detection() {
+        // v4, v6, bracketed v6, trailing dot — all address literals.
+        assert!(is_ip_literal_host("203.0.113.7"));
+        assert!(is_ip_literal_host("203.0.113.7."));
+        assert!(is_ip_literal_host("2001:db8::1"));
+        assert!(is_ip_literal_host("[2001:db8::1]"));
+        assert!(is_ip_literal_host("::ffff:203.0.113.7"));
+        assert!(is_ip_literal_host("  203.0.113.7  "));
+        // Names are not, including the numeric-looking ones DNS allows.
+        assert!(!is_ip_literal_host("example.com"));
+        assert!(!is_ip_literal_host("api.example.com"));
+        assert!(!is_ip_literal_host("203.0.113.7.nip.io"));
+        assert!(!is_ip_literal_host(""));
+    }
+
+    #[test]
+    fn dialog_offers_no_suffix_buttons_for_an_address_literal() {
+        // There is no suffix above an address: `*.203.0.113.7` could only ever
+        // match the address itself, and `*.2001:db8::1` is not a hostname form.
+        let suffix_ids = [
+            ID_ALLOW_SESSION_SUFFIX,
+            ID_ALLOW_PERM_SUFFIX,
+            ID_DENY_SESSION_SUFFIX,
+            ID_DENY_PERM_SUFFIX,
+        ];
+        for host in ["203.0.113.7", "2001:db8::1", "[2001:db8::1]"] {
+            let ids = dialog_button_ids(host);
+            assert_eq!(ids.len(), 7, "{host} must offer seven buttons: {ids:?}");
+            for id in suffix_ids {
+                assert!(!ids.contains(&id), "{host} must not offer {id}: {ids:?}");
+            }
+            // The default button must always exist, or TaskDialog has no focus
+            // target for Esc/Enter.
+            assert!(ids.contains(&ID_DENY_ONCE));
+            assert!(ids.contains(&ID_EXPLAIN_MORE));
+        }
+
+        // A hostname keeps all eleven, in display order.
+        assert_eq!(
+            dialog_button_ids("api.example.com"),
+            vec![
+                ID_ALLOW_ONCE,
+                ID_ALLOW_SESSION,
+                ID_ALLOW_SESSION_SUFFIX,
+                ID_ALLOW_PERM_HOST,
+                ID_ALLOW_PERM_SUFFIX,
+                ID_DENY_ONCE,
+                ID_DENY_SESSION,
+                ID_DENY_SESSION_SUFFIX,
+                ID_DENY_PERM_HOST,
+                ID_DENY_PERM_SUFFIX,
+                ID_EXPLAIN_MORE,
+            ]
+        );
+        // The address plan keeps the same relative order minus those four.
+        assert_eq!(
+            dialog_button_ids("203.0.113.7"),
+            vec![
+                ID_ALLOW_ONCE,
+                ID_ALLOW_SESSION,
+                ID_ALLOW_PERM_HOST,
+                ID_DENY_ONCE,
+                ID_DENY_SESSION,
+                ID_DENY_PERM_HOST,
+                ID_EXPLAIN_MORE,
+            ]
+        );
+    }
+
+    #[test]
+    fn button_labels_state_the_suffix_they_cover() {
+        let hint = "example.com";
+        assert_eq!(
+            button_label(ID_ALLOW_PERM_SUFFIX, hint),
+            "Allow permanently (*.example.com)"
+        );
+        assert_eq!(
+            button_label(ID_DENY_PERM_SUFFIX, hint),
+            "Deny permanently (*.example.com)"
+        );
+        assert_eq!(
+            button_label(ID_ALLOW_SESSION_SUFFIX, hint),
+            "Allow for this session (*.example.com)"
+        );
+        assert_eq!(
+            button_label(ID_DENY_SESSION_SUFFIX, hint),
+            "Deny for this session (*.example.com)"
+        );
+        // The host-scoped labels must not carry a suffix hint - they cover one host.
+        for id in [ID_ALLOW_ONCE, ID_ALLOW_SESSION, ID_ALLOW_PERM_HOST] {
+            assert!(
+                !button_label(id, hint).contains('*'),
+                "{id} must not claim a wildcard: {}",
+                button_label(id, hint)
+            );
+        }
+        assert_eq!(button_label(ID_EXPLAIN_MORE, hint), "Explain more");
     }
 
     #[test]

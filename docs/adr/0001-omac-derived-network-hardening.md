@@ -128,7 +128,10 @@ Adopt five omac-derived patterns plus a keystone fix (task zero), each scoped to
 > suffix wins. Session answers still live in the coordinator, are cleared by
 > `begin_launch`, and never reach the learned file. The reason for the four
 > buttons is the one that justified the first two: a run that touches ten
-> subdomains of one domain should not need ten clicks or a permanent rule.
+> subdomains of one domain should not need ten clicks or a permanent rule. An
+> address literal gets none of the four `*.{suffix}` buttons: no suffix sits above
+> an IP, `*.203.0.113.7` could only match the address itself, and `*.2001:db8::1`
+> is not a hostname form.
 
 **Suffix computation:** host with leftmost label removed when ≥3 labels, else the host itself. IP literals are never suffix-generalized. **[G-43]**
 

@@ -388,6 +388,9 @@ covers both. Resolution is the same as the permanent store's: a denial wins over
 an allowance, and within one disposition an exact host wins over a suffix. The
 audit names which rule answered, `scope=session` or `scope=session_suffix`.
 
+An IP address gets none of the `*.suffix` buttons: there is no suffix above an
+address, so only the once, this-host and `Explain more` choices appear.
+
 Only the permanent buttons change the learned store, which can be inspected with
 `saife learned list` and pruned with `saife learned revoke <host>`.
 
