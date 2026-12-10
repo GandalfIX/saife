@@ -33,6 +33,16 @@ minor release may break the profile schema; the error message names the fix.
 
 ### Changed
 
+- **`cargo-mutants` installs without `--locked`, so it builds on ARM64.** The lockfile
+  `cargo-mutants` 27.1.0 publishes still pins `fs2` 0.4.0 and `jobserver` 0.1.0, which
+  pull `winapi` 0.2.8 - a crate whose `ULONG_PTR` is cfg-gated for x86/x86_64 only, so
+  `cargo install cargo-mutants --locked` died with `cannot find type ULONG_PTR` on
+  `aarch64-pc-windows-msvc` before compiling a single line of the tool. Dropping
+  `--locked` keeps the tool version pinned by `--version` and lets cargo resolve
+  current transitive releases (`fs2` 0.4.3, `jobserver` 0.1.35, `winapi` 0.3.9), which
+  build on both architectures. `packaging/tests/check-devtools.ps1` now fails if the
+  flag comes back.
+
 - **The oracle answers from the vectors each backend applies, not from the profile.** A
   profile re-derivation missed the workspace `mxc` prepends, the launcher's own read-only
   directory, `.sandbox/<sid>` and its shims, and the ancestor traverse grants - so the
