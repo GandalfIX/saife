@@ -10,6 +10,14 @@ minor release may break the profile schema; the error message names the fix.
 
 ### Added
 
+- **`saife setup --check-only` reports agent-harness launch readiness.** A new
+  `Harnesses` section detects opencode and Claude Code as *absent*, *shim only* (an npm
+  `.cmd`/`.ps1` is not a PE image, so it cannot be the workload), *installed but not
+  granted* (a real `.exe` the profile cannot see, which a run reports as `0x80070002`),
+  or *runnable* — and for the last one, whether a bare name resolves or only an absolute
+  path does. `--require <id>` turns the report into an exit-code gate for unattended
+  setup. Detection is read-only: no install, no network, no launch. The manifest lives in
+  `src/harnesses.rs`; adding a harness is a data change.
 - **A session can be asked what it allows: `caps.sandbox.invalid`.** A local facade mount (no
   sidecar, no port, no token) answers two declared operations from the policy the session
   actually applied: `GET /` for the card (write roots, read-only roots, denied CLASSES, network

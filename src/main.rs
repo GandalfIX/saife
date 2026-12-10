@@ -2,6 +2,7 @@ mod audit;
 mod backend;
 mod caps;
 mod cli;
+mod harnesses;
 mod net;
 // Plugins/sidecars are a capability of the mxc backend; without the feature the
 // module is compiled but unreachable. Scoped to the feature state rather than a
@@ -123,8 +124,9 @@ fn main() {
             check_only,
             grant_drive_root,
             enable_loopback,
+            require,
         } => {
-            if let Err(e) = setup::check(check_only, grant_drive_root, enable_loopback) {
+            if let Err(e) = setup::check(check_only, grant_drive_root, enable_loopback, &require) {
                 eprintln!("[saife] setup check failed: {e:#}");
                 std::process::exit(1);
             }

@@ -418,6 +418,22 @@ guarantee for a request with unusual policy — the run probes its own exact req
 and that verdict is the one that counts. **On an unsupported host, use
 `--backend appcontainer`** (it needs no MXC tier) or run on a supported build.
 
+## How do I know whether an agent is runnable under saife?
+
+`saife setup --check-only` prints a `Harnesses (launch readiness)` section:
+
+| line reads | meaning |
+|---|---|
+| `runnable — … (bare name resolves)` | the executable is visible and its directory is on `PATH`; `-- opencode` works |
+| `runnable by path only — … (its directory is not on PATH)` | the executable is visible, but a bare name will not resolve; use the absolute path (the next line names it) |
+| `shim only — … is a shell shim, not a PE image` | an npm `.cmd`/`.ps1` was found; saife starts a PE image with no shell, so install the native build or run `cmd /c "<shim>"` |
+| `installed — … but the profile does not grant it` | add a read-only grant for the named directory (or pass `--allow <dir>:read`) |
+| `not detected` | nothing was found; the line names the official channel |
+
+`--require <id>` (repeatable; ids `opencode` and `claude`) makes `setup` exit nonzero after
+the report when a named harness is not runnable — useful for unattended setup and CI. The
+check is read-only: it installs nothing, touches no network, and starts no workload.
+
 ## `install.ps1` fails with "An Application Control policy has blocked this file"
 
 **Symptom** (from the installer's self-check or the version probe):

@@ -549,6 +549,13 @@ pub enum Cmd {
         /// Use this command to check the current exempt state.
         #[arg(long)]
         enable_loopback: bool,
+
+        /// Require a known agent harness to be launchable from a saife session;
+        /// repeatable. After the report, exits nonzero when a named harness is
+        /// absent, only a shell shim, or not granted by its profile.
+        /// Known ids: `opencode`, `claude`.
+        #[arg(long, value_name = "ID")]
+        require: Vec<String>,
     },
 }
 
@@ -729,6 +736,31 @@ mod tests {
             vec!["cmd".to_string()],
             "--runner must not swallow the workload"
         );
+    }
+
+    /// `setup --require` is the unattended gate (setup scripts and CI can use
+    /// it): it must accept repeats and keep the operator's order.
+    #[test]
+    fn setup_require_is_repeatable() {
+        let cli = Cli::parse_from([
+            "saife",
+            "setup",
+            "--check-only",
+            "--require",
+            "opencode",
+            "--require",
+            "claude",
+        ]);
+        let Cmd::Setup {
+            check_only,
+            require,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected Cmd::Setup");
+        };
+        assert!(check_only);
+        assert_eq!(require, vec!["opencode".to_string(), "claude".to_string()]);
     }
 
     #[test]
