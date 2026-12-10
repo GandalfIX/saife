@@ -90,6 +90,18 @@ field.
   host-build gate runs before any host ACL is written. Detection is read-only: no install,
   no network, no launch. The manifest lives in `src/harnesses.rs`; adding a harness is a
   data change.
+
+- **A profile can set the workload's environment: `env`.** A profile now carries a map of
+  names to literal values (no `$VAR` expansion, unlike a path), merged across `extends` with
+  the child winning a collision - two parents that disagree are a hard error that names both,
+  because a silently picked value would differ between a session that extends one parent and
+  one that extends both. Both backends apply the map, so the same profile behaves the same
+  under AppContainer and MXC. Seven names stay session-owned and cannot be set from a
+  profile: `PATH`, `PYTHONPATH`, `SAIFE_SESSION_SID` and the four proxy variables
+  (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `SAIFE_PROXY_PORT`), matched ASCII
+  case-insensitively because Windows environment names are - each carries the sandbox's own
+  wiring, and a profile that could rewrite it would break the shims, the session marker or
+  the egress path it is meant to use.
 - **A session can be asked what it allows: `caps.sandbox.invalid`.** A local facade mount (no
   sidecar, no port, no token) answers two declared operations from the policy the session
   actually applied: `GET /` for the card (write roots, read-only roots, denied CLASSES, network
@@ -142,6 +154,16 @@ field.
   (`content-type`, `accept`, `accept-language`, `if-match`, `if-none-match`, `range`,
   `x-atlassian-token`, `user-agent`) is relayed instead of no header at all. `authorization`,
   `cookie`, `host`, `content-length` and `x-facade-token` still cannot reach a sidecar.
+
+- **The `opencode` profile points `OPENCODE_PTY_BIN` at a path that cannot be spawned.** Inside
+  the container the PTY helper publishes its pipe under
+  `\Sessions\<n>\AppContainerNamedObjects\<sid>\`, while the client's `WaitNamedPipe` resolves
+  the plain `\\.\pipe\<name>` - so a busy instance reads as a failed connect and OpenCode spends
+  two 5 s readiness windows before falling back, 10 to 30 s per shell tool call. A spawn error is
+  not retried, so the fallback becomes immediate. Persistent terminals stay unavailable, as they
+  already were. The measurement and the real upstream fix (Bun must qualify the pipe-wait
+  request, or `opencode-pty` must avoid `PIPE_BUSY`) are in
+  `docs/notes/2026-12-10-opencode-pty-container-pipes.md`.
 
 - **`chrono` is the one advisory that stays, and `deny.toml` now says why.** It is unmaintained
   in every version (RUSTSEC-2026-0543) and arrives only through the exact-pinned `mxc-sdk` 1.0.1;

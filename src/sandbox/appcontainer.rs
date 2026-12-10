@@ -1267,7 +1267,12 @@ fn is_credential_shaped_env(name: &str) -> bool {
 /// routing through it would loop).
 /// `proxy: None` (block-net case) explicitly clears all four vars so a
 /// parent shell's proxy settings don't leak into the sandboxed process.
-pub fn build_env_block(sid: &str, cwd: &std::path::Path, proxy: Option<&ProxyEnv>) -> Vec<u16> {
+pub fn build_env_block(
+    sid: &str,
+    cwd: &std::path::Path,
+    proxy: Option<&ProxyEnv>,
+    extra: &std::collections::BTreeMap<String, String>,
+) -> Vec<u16> {
     let bin_abs = cwd.join(format!(".sandbox\\{sid}\\bin"));
     let bin_path = bin_abs.to_string_lossy().to_string();
     let pyshim_path = cwd
@@ -1355,6 +1360,22 @@ pub fn build_env_block(sid: &str, cwd: &std::path::Path, proxy: Option<&ProxyEnv
     }
     if !session_sid_overridden {
         vars.push(("SAIFE_SESSION_SID".to_string(), sid.to_string()));
+    }
+    // The profile's own variables, last so they win over an inherited name.
+    // The managed names are not overridable: they carry the sandbox's wiring
+    // (the PATH/PYTHONPATH shims, the session marker, the proxy).
+    for (key, value) in extra {
+        if crate::profile::is_managed_env_key(key) {
+            continue;
+        }
+        if let Some(existing) = vars
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        {
+            existing.1 = value.clone();
+        } else {
+            vars.push((key.clone(), value.clone()));
+        }
     }
     // Append any proxy vars that were not present in the parent env.
     let proxy_values = [http_proxy, https_proxy, sandbox_proxy_port, no_proxy];
@@ -2313,7 +2334,7 @@ mod env_block_tests {
     fn env_block_prepends_path_and_clears_proxy_vars() {
         let sid = "testsid";
         let cwd = std::path::Path::new(r"C:\some\cwd");
-        let vars = decode(&build_env_block(sid, cwd, None));
+        let vars = decode(&build_env_block(sid, cwd, None, &Default::default()));
         let get = |name: &str| {
             vars.iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -2337,6 +2358,43 @@ mod env_block_tests {
         // child-side env sanitization (venv strips PYTHONPATH but copies
         // every other var).
         assert_eq!(get("SAIFE_SESSION_SID"), "testsid");
+    }
+
+    /// A profile's `env` reaches the child, but the four names the sandbox owns
+    /// cannot be taken over: a profile PATH would bypass the session's shims and
+    /// a profile `SAIFE_SESSION_SID` would lie to the pyshim about the session.
+    #[test]
+    fn env_block_applies_profile_variables_but_not_managed_names() {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert(
+            "OPENCODE_PTY_BIN".to_string(),
+            r"C:\nonexistent\opencode-pty.exe".to_string(),
+        );
+        extra.insert("PATH".to_string(), r"C:\escape".to_string());
+        extra.insert("SAIFE_SESSION_SID".to_string(), "forged".to_string());
+        let cwd = std::path::Path::new(r"C:\some\cwd");
+        let vars = decode(&build_env_block("testsid", cwd, None, &extra));
+        let get = |name: &str| {
+            vars.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+                .expect("env var present")
+        };
+        assert_eq!(
+            get("OPENCODE_PTY_BIN"),
+            r"C:\nonexistent\opencode-pty.exe",
+            "a profile variable reaches the child"
+        );
+        assert!(
+            get("PATH").starts_with(r"C:\some\cwd\.sandbox\testsid\bin;"),
+            "PATH stays the session's shim: {}",
+            get("PATH")
+        );
+        assert_eq!(
+            get("SAIFE_SESSION_SID"),
+            "testsid",
+            "the session marker is not overridable"
+        );
     }
 
     /// P1.6(c): the proxy variables carry *this run's* typed credential.
@@ -2368,6 +2426,7 @@ mod env_block_tests {
             "testsid",
             std::path::Path::new(r"C:\some\cwd"),
             Some(&proxy),
+            &Default::default(),
         ));
         let get = |name: &str| {
             vars.iter()
@@ -2394,7 +2453,12 @@ fn credential_shaped_env_vars_do_not_reach_the_child() {
         std::env::set_var("SAIFE_TEST_GITHUB_TOKEN", "ghp_should_not_ship");
         std::env::set_var("SAIFE_TEST_ORDINARY", "visible");
     }
-    let block = build_env_block("s", std::path::Path::new(r"C:\proj"), None);
+    let block = build_env_block(
+        "s",
+        std::path::Path::new(r"C:\proj"),
+        None,
+        &Default::default(),
+    );
     let mut names: Vec<String> = Vec::new();
     let mut cur = String::new();
     for u in block {

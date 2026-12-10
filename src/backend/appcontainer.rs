@@ -33,6 +33,7 @@ fn run_appcontainer_session(req: &SessionRequest<'_>) -> Result<i32> {
     let net_cfg_resolved = req.net_cfg;
     let fs = req.fs;
     let limits = req.limits;
+    let env = req.env;
     let exposed = req.exposed;
     let audit_strict = req.audit_strict;
     let print_sid = req.print_sid;
@@ -270,7 +271,7 @@ fn run_appcontainer_session(req: &SessionRequest<'_>) -> Result<i32> {
         return Ok(EXIT_REFUSED);
     }
 
-    let env_block = sandbox::build_env_block(sid, cwd, proxy.as_ref().map(|(_, env)| env));
+    let env_block = sandbox::build_env_block(sid, cwd, proxy.as_ref().map(|(_, env)| env), env);
 
     let cmdline = join_cmdline(cmd);
 

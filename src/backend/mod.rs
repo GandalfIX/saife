@@ -73,6 +73,10 @@ pub struct SessionRequest<'a> {
     pub net_cfg: &'a net::NetworkConfig,
     pub fs: &'a profile::FilesystemSlice,
     pub limits: &'a profile::Limits,
+    /// Extra environment variables from the resolved profile. The backends apply
+    /// them under their own managed names (`PATH`, `PYTHONPATH`,
+    /// `SAIFE_SESSION_SID`, the proxy variables), which stay authoritative.
+    pub env: &'a std::collections::BTreeMap<String, String>,
     /// The session profile's `runner.sync.paths`: what a build request that names
     /// no paths inherits. Empty is the whole project.
     #[cfg_attr(not(feature = "mxc-backend"), allow(dead_code))]
