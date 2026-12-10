@@ -51,7 +51,12 @@ pub fn check_runtime() -> Result<()> {
 
 /// Called from `setup`: reports the feature matrix (`--check-only`) and/or
 /// applies the one-time drive-root grant (`--grant-drive-root`).
-pub fn check(check_only: bool, grant_drive_root: bool, enable_loopback: bool) -> Result<()> {
+pub fn check(
+    check_only: bool,
+    grant_drive_root: bool,
+    enable_loopback: bool,
+    require: &[String],
+) -> Result<()> {
     if grant_drive_root {
         grant_drive_roots()?;
         // After granting, fall through to the report so the user sees the
@@ -108,11 +113,30 @@ pub fn check(check_only: bool, grant_drive_root: bool, enable_loopback: bool) ->
             "available (signing key generated on first run)"
         }
     );
+    print_harness_report(require)?;
 
     if !build_supported(build) {
         bail!("host build {build} is below minimum {MIN_BUILD} (AppContainer RuleSet unavailable)");
     }
     Ok(())
+}
+
+/// `setup`'s harness section: detection only, no install and no launch.
+///
+/// `--require` turns the report into a gate for unattended setup: after the
+/// report, a named harness that is absent, shim-only, or not granted fails the
+/// command. Detection is read-only and lives in [`crate::harnesses`].
+fn print_harness_report(require: &[String]) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let reports = crate::harnesses::reports(&cwd);
+    println!("Harnesses (launch readiness):");
+    for report in &reports {
+        println!("  {:<9}: {}", report.name, report.headline);
+        if let Some(remedy) = &report.remedy {
+            println!("             {remedy}");
+        }
+    }
+    crate::harnesses::require(&reports, require)
 }
 
 /// Network-posture report lines (setup --check-only). Extracted so the
