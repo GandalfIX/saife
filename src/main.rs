@@ -1138,6 +1138,7 @@ fn run_inner(
         net_cfg: &net_cfg_resolved,
         fs: &fs,
         limits: &limits,
+        env: &resolved.env,
         runner_paths: &resolved.runner.paths,
         exposed,
         audit_strict,

@@ -207,3 +207,23 @@ with an empty allow-list" belongs to that task, not to a profile.
 profile additionally grants the three AppData state directories, the WinGet tree
 read-only (so the executable is found), and its model-catalogue and provider
 hosts.
+
+The profile carries one `env` entry:
+
+```json
+{ "env": { "OPENCODE_PTY_BIN": "C:\\nonexistent\\opencode-pty.exe" } }
+```
+
+`OPENCODE_PTY_BIN` is the environment variable OpenCode uses to locate its
+persistent-PTY helper (`opencode-pty`). Inside a saife container the helper's
+named pipe lives in the container's object namespace
+(`\Sessions\<n>\AppContainerNamedObjects\<sid>\`) while the client's
+`WaitNamedPipe` resolves the unqualified `\\.\pipe\<name>`, so a busy instance is
+reported as a failed connect. OpenCode then spends two five-second readiness
+windows (10–30 s per shell tool call) before falling back to spawning the shell
+directly. Pointing the variable at a path that cannot be spawned makes that
+failure immediate (a spawn error is not retried), so every shell call runs at the
+speed of the command itself. The cost is that OpenCode's *persistent* terminals
+are unavailable — which they already are in the container. Remove the entry once
+the helper understands container pipe namespaces (see the upstream issue in
+`docs/notes/`).

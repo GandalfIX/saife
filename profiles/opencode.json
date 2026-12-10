@@ -36,6 +36,9 @@
       "*.trustedtokens.eu"
     ]
   },
+  "env": {
+    "OPENCODE_PTY_BIN": "C:\\nonexistent\\opencode-pty.exe"
+  },
   "limits": {
     "workloadTimeoutSecs": 14400
   }

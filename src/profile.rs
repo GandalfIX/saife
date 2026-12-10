@@ -118,6 +118,7 @@ fn show_profile_inner(name: &str, expanded: bool) -> Result<i32> {
             network: resolve_network_slice(&raw.network),
             limits: resolve_limits_slice(&raw.limits),
             runner: resolve_runner_slice(&raw.runner),
+            env: raw.env.clone().unwrap_or_default(),
         };
         let groups_expanded = expand_groups_for_show(&groups);
         println!("{}", to_expanded_json(&resolved, &groups_expanded));
@@ -177,6 +178,8 @@ pub fn to_expanded_json(
             "prompt_timeout_secs": resolved.limits.prompt_timeout_secs,
             "workload_timeout_secs": resolved.limits.workload_timeout_secs,
         },
+        // Extra environment variables the profile injects into the workload.
+        "env": &resolved.env,
         // The build runner's copy allow-list: `[]` means "the whole project", which is what
         // every profile that predates the field resolves to.
         "runner": {
@@ -902,6 +905,13 @@ pub struct ResolvedProfile {
     pub network: NetworkSlice,
     pub limits: LimitsSlice,
     pub runner: RunnerSyncSlice,
+    /// Extra environment variables this profile injects into the workload.
+    ///
+    /// Merged across `extends` (the child wins on a name collision) and layered
+    /// over the backend's own environment by both backends. The session-managed
+    /// names (`PATH`, `PYTHONPATH`, `SAIFE_SESSION_SID`, the four proxy variables)
+    /// cannot be overridden here: they carry the sandbox's own wiring.
+    pub env: BTreeMap<String, String>,
 }
 
 /// `"extends": "parent"` or `"extends": ["a", "b"]`. Untagged, so the single-parent
@@ -936,6 +946,24 @@ impl<'de> serde::Deserialize<'de> for OneOrMany {
     }
 }
 
+/// Environment names the session owns: a profile's `env` map cannot override
+/// them, because each is part of the sandbox's own wiring (the PATH/PYTHONPATH
+/// shims, the session marker, the proxy). Matching is ASCII case-insensitive
+/// because Windows environment names are.
+pub fn is_managed_env_key(name: &str) -> bool {
+    [
+        "PATH",
+        "PYTHONPATH",
+        "SAIFE_SESSION_SID",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "SAIFE_PROXY_PORT",
+        "NO_PROXY",
+    ]
+    .iter()
+    .any(|managed| name.eq_ignore_ascii_case(managed))
+}
+
 /// Raw profile JSON (v1 schema).
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -962,6 +990,10 @@ pub struct RawProfile {
     pub runner: Option<RawRunner>,
     #[serde(default)]
     pub workdir: Option<Workdir>,
+    /// Extra environment variables for the workload. Values are literal: this
+    /// field does not expand `$VAR` the way a filesystem path does.
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -1275,6 +1307,7 @@ pub fn load_and_resolve(name: &str, cwd: &Path) -> Result<ResolvedProfile> {
         network: resolve_network_slice(&raw.network),
         limits: resolve_limits_slice(&raw.limits),
         runner: resolve_runner_slice(&raw.runner),
+        env: raw.env.clone().unwrap_or_default(),
     })
 }
 
@@ -1355,6 +1388,9 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
     let mut prompt_secs: Vec<(String, u32)> = Vec::new();
     let mut workload_secs: Vec<(String, u32)> = Vec::new();
     let mut runner_paths: Vec<String> = Vec::new();
+    // Env values merge per name; the parent that defined a name is kept so a
+    // disagreement can name both sides.
+    let mut env_map: BTreeMap<String, (String, String)> = BTreeMap::new();
 
     for (spelled, part) in parts {
         // The refusal must name the PARENT, not the spelling: a profile reached as
@@ -1373,6 +1409,23 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
         }
         if let Some(s) = &part.security {
             groups.extend(s.groups.iter().cloned());
+        }
+        if let Some(part_env) = &part.env {
+            for (key, value) in part_env {
+                match env_map.get(key) {
+                    Some((first_name, first_value)) if first_value != value => {
+                        bail!(
+                            "`env.{key}` conflicts between parents `{first_name}` and `{n}`: \
+                             {first_value} vs {value} - set it in the child to choose, or make \
+                             the parents agree"
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        env_map.insert(key.clone(), (n.to_string(), value.clone()));
+                    }
+                }
+            }
         }
         if let Some(net) = &part.network {
             allow_domain.extend(net.allow_domain.iter().cloned());
@@ -1493,6 +1546,16 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
             })
         },
         workdir: None,
+        env: if env_map.is_empty() {
+            None
+        } else {
+            Some(
+                env_map
+                    .into_iter()
+                    .map(|(key, (_, value))| (key, value))
+                    .collect(),
+            )
+        },
     })
 }
 
@@ -1646,6 +1709,16 @@ fn merge_profiles(parent: RawProfile, child: RawProfile) -> RawProfile {
         (None, Some(c)) => Some(c),
         (None, None) => None,
     };
+    // Child wins per name; the parent fills the names the child left alone.
+    let env = match (parent.env, child.env) {
+        (Some(mut p), Some(c)) => {
+            p.extend(c);
+            Some(p)
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
     RawProfile {
         meta: child.meta.or(parent.meta),
         extends: None, // chain already resolved
@@ -1662,6 +1735,7 @@ fn merge_profiles(parent: RawProfile, child: RawProfile) -> RawProfile {
         limits,
         runner,
         workdir: child.workdir.or(parent.workdir),
+        env,
     }
 }
 
@@ -2547,6 +2621,7 @@ mod tests {
             },
             limits: LimitsSlice::default(),
             runner: RunnerSyncSlice::default(),
+            env: Default::default(),
         };
         let groups_expanded: Vec<(String, Vec<PathBuf>)> =
             vec![("python_runtime".into(), vec![PathBuf::from(r"C:\Py312")])];
@@ -2628,6 +2703,60 @@ mod tests {
         let merged = merge_profiles(parent, child);
         let n = merged.network.unwrap();
         assert_eq!(n.deny_domain.len(), 2);
+    }
+
+    /// `env` is the one map that merges per name: the child overrides a parent's
+    /// value and keeps every name it did not mention.
+    #[test]
+    fn merge_profiles_lets_the_child_override_one_env_name() {
+        let mut parent_env = BTreeMap::new();
+        parent_env.insert("A".to_string(), "parent-a".to_string());
+        parent_env.insert("B".to_string(), "parent-b".to_string());
+        let mut child_env = BTreeMap::new();
+        child_env.insert("B".to_string(), "child-b".to_string());
+        child_env.insert("C".to_string(), "child-c".to_string());
+        let parent = RawProfile {
+            env: Some(parent_env),
+            ..Default::default()
+        };
+        let child = RawProfile {
+            env: Some(child_env),
+            ..Default::default()
+        };
+        let merged = merge_profiles(parent, child).env.unwrap();
+        assert_eq!(merged.get("A").map(String::as_str), Some("parent-a"));
+        assert_eq!(merged.get("B").map(String::as_str), Some("child-b"));
+        assert_eq!(merged.get("C").map(String::as_str), Some("child-c"));
+    }
+
+    /// A profile can inject workload environment variables; the session's own
+    /// names stay out of reach.
+    #[test]
+    fn a_profile_can_set_workload_environment_variables() {
+        let raw: RawProfile = serde_json::from_str(
+            r#"{"meta":{"name":"m","schema_version":1},"env":{"OPENCODE_PTY_BIN":"C:\\nonexistent\\opencode-pty.exe"}}"#,
+        )
+        .expect("the env block parses");
+        assert_eq!(
+            raw.env
+                .as_ref()
+                .and_then(|e| e.get("OPENCODE_PTY_BIN"))
+                .map(String::as_str),
+            Some(r"C:\nonexistent\opencode-pty.exe")
+        );
+        for managed in [
+            "PATH",
+            "path",
+            "PYTHONPATH",
+            "SAIFE_SESSION_SID",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "SAIFE_PROXY_PORT",
+            "NO_PROXY",
+        ] {
+            assert!(is_managed_env_key(managed), "{managed} is the session's");
+        }
+        assert!(!is_managed_env_key("OPENCODE_PTY_BIN"));
     }
 
     /// `runner.sync.paths` is the session profile's copy allow-list. It is PROJECT-relative,
@@ -2725,6 +2854,7 @@ mod tests {
                 workload_timeout_secs: None,
             },
             runner: RunnerSyncSlice::default(),
+            env: Default::default(),
         };
         let json = to_expanded_json(&resolved, &[]);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -2922,6 +3052,7 @@ mod tests {
                 workload_timeout_secs: Some(3600),
             },
             runner: RunnerSyncSlice::default(),
+            env: Default::default(),
         };
         let v: serde_json::Value = serde_json::from_str(&to_expanded_json(&resolved, &[])).unwrap();
         assert_eq!(v["limits"]["prompt_timeout_secs"], 30);

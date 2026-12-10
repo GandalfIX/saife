@@ -24,6 +24,7 @@ impl ContainmentBackend for MxcBackend {
             req.net_cfg,
             req.fs,
             req.limits,
+            req.env,
             req.runner_paths,
             req.exposed,
             req.audit_strict,
@@ -143,6 +144,8 @@ fn run_mxc_session(
     net_cfg: &net::NetworkConfig,
     fs: &profile::FilesystemSlice,
     limits: &profile::Limits,
+    // The resolved profile's extra environment variables (child wins over parents).
+    env: &std::collections::BTreeMap<String, String>,
     // The session profile's `runner.sync.paths`: what a build request that names no paths
     // inherits. Empty is the whole project, i.e. what every profile without the block gets.
     runner_paths: &[String],
@@ -459,11 +462,22 @@ fn run_mxc_session(
     let input = net::mxc::MxcSessionInput {
         command: join_cmdline(cmd),
         working_directory: Some(cwd.display().to_string()),
-        // The one env marker both backends inject. The rest of the AppContainer
-        // block is AppContainer-specific: its `PATH`/`PYTHONPATH` shims point into
-        // `.sandbox/<sid>` (which MXC does not use), and the proxy variables come
+        // Profile environment first, the session marker last. The managed names
+        // (`PATH`, `PYTHONPATH`, the proxy variables, the marker) are the
+        // session's own wiring and are not overridable from a profile; the SDK
+        // layers what is left over the user's default block. The rest of the
+        // AppContainer block is AppContainer-specific: its shims point into
+        // `.sandbox/<sid>` (which MXC does not use) and the proxy variables come
         // from the SDK's `runtimeConfig.networkProxy`.
-        environment: vec![("SAIFE_SESSION_SID".to_string(), sid.to_string())],
+        environment: env
+            .iter()
+            .filter(|(key, _)| !profile::is_managed_env_key(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .chain(std::iter::once((
+                "SAIFE_SESSION_SID".to_string(),
+                sid.to_string(),
+            )))
+            .collect(),
         filesystem,
         network: net::mxc::MxcNetworkInput {
             proxy_port,

@@ -233,6 +233,29 @@ Two consequences worth knowing:
 When either stream is redirected, the captured mode is chosen automatically and
 nothing changes for existing callers.
 
+**OpenCode's PTY helper costs minutes inside the container.** OpenCode spawns a
+persistent-PTY helper (`opencode-pty`) and talks to it over a named pipe. In the
+container the helper's pipe is created in the session's object namespace
+(`\Sessions\<n>\AppContainerNamedObjects\<sid>\opencode-pty-<id>`), while the
+client's `WaitNamedPipe` resolves the plain `\\.\pipe\opencode-pty-<id>` and
+reports a busy instance as a failed connect. OpenCode then retries with two
+five-second readiness windows before falling back to running the shell directly:
+**10–30 s for every shell tool call** (measured: 10, 15, 20 and 25 s cycles in
+`~/.local/share/opencode/log/opencode.log`). The shipped `profiles/opencode.json`
+therefore sets
+
+```json
+{
+  "meta": { "name": "opencode", "version": "1.0.0", "schema_version": 1 },
+  "env": { "OPENCODE_PTY_BIN": "C:\\nonexistent\\opencode-pty.exe" }
+}
+```
+
+which makes the helper spawn fail immediately — a *spawn* error is not retried —
+so the fallback costs nothing. Persistent terminals stay unavailable; they
+already are in the container. Remove the entry when the helper understands
+container pipe namespaces (`docs/notes/2026-12-10-opencode-pty-container-pipes.md`).
+
 > **Known limitation (mxc-sdk 1.0.1): a stat of an ANCESTOR of a granted path is
 > refused.** Writing *inside* a grant works (path resolution through the
 > ancestors is implicit); reading their attributes is not, and
