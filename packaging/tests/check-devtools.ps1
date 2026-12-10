@@ -49,6 +49,15 @@ foreach ($n in $requiredNames) {
     }
 }
 
+# cargo-mutants must NOT be installed with --locked. Its published lockfile still pins
+# fs2 0.4.0 and jobserver 0.1.0, whose winapi 0.2.8 has no ARM64 cfg gates, so a
+# --locked install fails outright on ARM64 Windows. The tool version stays pinned by
+# --version; only the transitive resolution is left to cargo.
+$mutants = @($payload.checks | Where-Object { $_.name -eq 'cargo-mutants' })
+if ($mutants.Count -eq 1 -and (@($mutants[0].fix) -match '--locked').Count -gt 0) {
+    $failures += 'cargo-mutants install uses --locked, which cannot build on ARM64 Windows (winapi 0.2.8)'
+}
+
 # Without -SkipOptional, the optional rows must appear and be optional. This is the regression that
 # keeps a tool from being silently promoted to required (which would block every clean clone).
 $fullRaw = & pwsh -NoProfile -File $checker -Json 2>&1 | Out-String
