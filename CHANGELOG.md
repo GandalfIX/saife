@@ -37,6 +37,15 @@ field.
   timeout), four auth shapes, `http://web.sandbox.invalid/<route>/<path>` addressing, streamed
   responses, redirects returned rather than followed, and named refusals. Policy tests run under
   `python -m unittest`; a hermetic Rust leg drives the real sidecar against a loopback origin.
+- **`plugins/gh-gateway/`.** The GitHub CLI with a declared surface: `POST /exec` names one verb
+  from a policy file (`"pr list"`, `"api"`, …), one repository from an allow-list, and an argument
+  array whose tokens are one argv element each. `gh` runs host-side with the stored token, a
+  plugin-private `GH_CONFIG_DIR` (the operator's own `gh auth login` never authorises a call), a
+  minimal child environment, a bounded reader and a timeout that kill the child. A verb, repo or
+  `--repo`/`--hostname` override that is not declared is refused before any process starts. This is
+  the shape a sandboxed `gh` needs: the CLI speaks HTTPS only, so the plain-HTTP facade cannot be
+  its upstream, and the alternative — a token in the workload's environment — is the leak the
+  credential store exists to prevent.
 
 - **The clipboard is a per-session grant: `--clipboard none|read|write|all`, profile
   `ui.clipboard`.** `none` stays the default and is the `mxc` backend's job-object
