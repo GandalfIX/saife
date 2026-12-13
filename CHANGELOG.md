@@ -115,7 +115,10 @@ field.
   row, ambiguous rows, OS refusal). `unknown` is recorded as a gap, never guessed into an
   identity, and the row's state is ignored on purpose so a half-closed connection still names its
   owner. Evidence only: no decision reads it, which is what makes it safe to land before the
-  binary-scoped rules it enables.
+  binary-scoped rules it enables. The measurement runs on a connection the peer has **not**
+  authenticated yet, so its cost is bounded: it happens on a blocking thread (the proxy runtime has
+  one worker), the digest is capped at 64 MiB and cached per `(path, size, mtime)`, and `/sandbox/*`
+  connections skip it because their facade leaves carry no owner field.
 
 - **A session can be asked what it allows: `caps.sandbox.invalid`.** A local facade mount (no
   sidecar, no port, no token) answers two declared operations from the policy the session
