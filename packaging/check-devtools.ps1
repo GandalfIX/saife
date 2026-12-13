@@ -138,8 +138,14 @@ $tools = @(
             if (-not $v) { return @{ Ok = $false } }
             return @{ Ok = $true; Found = $v }
         }
-        Fix      = @(@{ Exe = 'cargo'; Args = @('install', 'cargo-mutants', '--locked', '--version', '27.1.0'); Admin = $false
-                        Label = 'cargo install cargo-mutants --locked --version 27.1.0' })
+        # No --locked: the Cargo.lock cargo-mutants 27.1.0 publishes still pins fs2 0.4.0
+        # and jobserver 0.1.0, which pull winapi 0.2.8 - a crate whose ULONG_PTR is
+        # cfg-gated for x86/x86_64 only, so --locked cannot build on ARM64 Windows
+        # (aarch64-pc-windows-msvc). Resolved without it, the same pinned tool version
+        # takes current transitive releases (fs2 0.4.3, jobserver 0.1.35, winapi 0.3.9),
+        # which build on both architectures; --version still pins cargo-mutants itself.
+        Fix      = @(@{ Exe = 'cargo'; Args = @('install', 'cargo-mutants', '--version', '27.1.0'); Admin = $false
+                        Label = 'cargo install cargo-mutants --version 27.1.0' })
         WhenMissing = 'https://sourceforge.net/p/cargo-mutants/'
     }
     @{
