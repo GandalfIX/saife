@@ -381,14 +381,28 @@ fn grant_one(ac_sid: &PSID, e: &AllowEntry, journal: Option<&DaclJournal>) -> Re
         // reference monitor recomputes them), and `prepare_child` has to tell
         // that fresh marker apart from PROTECTION AN EARLIER SESSION DELIBERATELY
         // LANDED (the `.sandbox` isolation tree): only the deliberate kind
-        // stays skipped. The snapshot is bounded by the same walk cap
-        // propagation uses, so its cost is the one walk this entry already
-        // pays.
+        // stays skipped.
+        //
+        // This is a SECOND walk, under the same cap `propagate_grant` uses, at
+        // the cost of one extra DACL read per object (measured: 58-131 us each,
+        // so about 2.6 s on a 20_000-object tree, which is why the cap has to
+        // count objects VISITED and not objects found). It cannot run later: the
+        // information exists only before the write. A snapshot that stops at the
+        // cap is treated as holding EVERY protected child - an incomplete
+        // picture must not widen the grant - so it fails closed and says so.
         let pre_protected = if should_propagate(e) {
             snapshot_protected_descendants(&e.win32_path, PROPAGATE_MAX_OBJECTS)
         } else {
-            std::collections::HashSet::new()
+            ProtectedSnapshot::default()
         };
+        if pre_protected.truncated {
+            eprintln!(
+                "[saife] warning: pre-write protection snapshot for {:?} truncated at \
+                 {PROPAGATE_MAX_OBJECTS} objects; every PROTECTED descendant is treated as \
+                 pre-held, so the grant stops at those boundaries",
+                e.win32_path
+            );
+        }
 
         apply_dacl_kernel(&path_str, new_acl, e.protected)?;
 
@@ -446,11 +460,12 @@ struct PropagateStats {
     /// Children whose ACE write failed (tolerated — mirrors
     /// grant_access's per-entry error tolerance).
     failed: usize,
-    /// Children skipped without a write: PROTECTED DACL (inheritance — and
-    /// therefore propagation — stops at PROTECTED boundaries; also keeps
-    /// sibling sessions' `.sandbox\<sid>` subtrees isolated) or no DACL at
-    /// all (a null DACL is world-accessible: the child can already use the
-    /// object, and writing one would strip the owner's access).
+    /// Children skipped without a write: a PROTECTED DACL the pre-write
+    /// snapshot holds (inheritance — and therefore propagation — stops at a
+    /// boundary an earlier session landed, which keeps sibling sessions'
+    /// `.sandbox\<sid>` subtrees isolated), or no DACL at all (a null DACL is
+    /// world-accessible: the child can already use the object, and writing one
+    /// would strip the owner's access).
     skipped: usize,
     /// True when the walk stopped early at `max_objects`.
     truncated: bool,
@@ -503,7 +518,8 @@ fn is_under_system_root(path: &std::path::Path) -> bool {
 /// Write the entry's ACE onto every pre-existing descendant of the granted
 /// root: files and reparse points get a non-inheritable ACE, subdirs an
 /// inheritable one (so files created later inherit at creation time).
-/// PROTECTED/null-DACL subtrees are skipped and not descended into.
+/// Null-DACL subtrees, and PROTECTED subtrees the pre-write snapshot holds,
+/// are skipped and not descended into.
 /// Every applied write is journaled, so teardown needs no walk of its own
 /// — journal replay covers the children exactly like the roots.
 fn propagate_grant(
@@ -511,7 +527,7 @@ fn propagate_grant(
     e: &AllowEntry,
     journal: Option<&DaclJournal>,
     max_objects: usize,
-    pre_protected: &std::collections::HashSet<String>,
+    pre_protected: &ProtectedSnapshot,
 ) -> PropagateStats {
     let mut stats = PropagateStats::default();
     let mut batch: Vec<PendingChild> = Vec::new();
@@ -560,15 +576,16 @@ fn propagate_grant(
 }
 
 /// Read one child's DACL and stage its write. Returns Ok(false) when the
-/// child must be skipped WITHOUT a write and its subtree must not be
-/// walked (PROTECTED DACL or null DACL).
+/// child must be skipped WITHOUT a write and its subtree must not be walked:
+/// a null DACL (already world-accessible, and writing one would strip the
+/// owner), or a PROTECTED DACL that the pre-write snapshot holds.
 fn prepare_child(
     ac_sid: &PSID,
     path: &std::path::Path,
     e: &AllowEntry,
     inheritable: bool,
     batch: &mut Vec<PendingChild>,
-    pre_protected: &std::collections::HashSet<String>,
+    pre_protected: &ProtectedSnapshot,
 ) -> Result<bool> {
     let path_str = path.to_string_lossy().to_string();
     let path_w = HSTRING::from(&path_str);
@@ -589,22 +606,24 @@ fn prepare_child(
             return Err(HRESULT::from_win32(r.0).into());
         }
 
-        let mut control: u16 = 0;
-        let mut revision = 0u32;
-        let dacl_protected = GetSecurityDescriptorControl(sd, &mut control, &mut revision).is_ok()
-            && (control & SE_DACL_PROTECTED.0) != 0;
+        // An unreadable control word counts as PROTECTED: an object whose
+        // protection cannot be read must not be written into.
+        let dacl_protected = is_protected(sd).unwrap_or(true);
         // PROTECTED handling after the parent's kernel write: a direct Nt
         // write marks every descendant protected (their inherited ACEs are
         // stale until recomputed), so protection alone no longer means
         // "deliberately out of the grant". Only protection that ALREADY sat
         // on the object before this entry's write (the pre-write snapshot)
         // stays out of the grant — that is the `.sandbox` isolation tree and
-        // any explicit earlier decision. A descendant whose protection the
-        // THIS entry's write created is rewritten here like every other
-        // child: it gets the entry's ACE (which repairs its inherited
-        // staleness, `set_dacl_kernel` records the recompute request). A
-        // null DACL is still world-accessible and stays untouched.
-        let pre_held = pre_protected.contains(&path_str);
+        // any explicit earlier decision. A descendant whose protection THIS
+        // entry's write created is rewritten here like every other child: it
+        // gets the entry's ACE (which repairs its inherited staleness,
+        // `set_dacl_kernel` records the recompute request). A null DACL is
+        // still world-accessible and stays untouched.
+        //
+        // A truncated snapshot holds every protected child (`holds`), so an
+        // incomplete picture stops the grant instead of widening it.
+        let pre_held = pre_protected.holds(&path_str);
         if dacl_ptr.is_null() || (dacl_protected && pre_held) {
             let _ = LocalFree(Some(HLOCAL(sd.0 as *mut _)));
             return Ok(false);
@@ -653,43 +672,83 @@ fn prepare_child(
     }
 }
 
-/// Enumerate the descendants of `root` WITHOUT writing, recording which
-/// already sit under a PROTECTED DACL before this entry's write lands.
+/// Which descendants already sat under a PROTECTED DACL before this entry's
+/// write landed, and whether the walk could look at all of them.
+///
+/// `truncated` is part of the answer, not a diagnostic: a snapshot that stopped
+/// at the cap cannot say which protected subtrees lie beyond it, so every
+/// protected child is treated as held. Failing closed is the only safe direction
+/// here - the alternative is writing the session ACE into a subtree an earlier
+/// session protected on purpose.
+#[derive(Debug, Default)]
+struct ProtectedSnapshot {
+    held: std::collections::HashSet<String>,
+    truncated: bool,
+}
+
+impl ProtectedSnapshot {
+    /// Was this path known to be protected BEFORE this entry's write?
+    fn holds(&self, path: &str) -> bool {
+        self.truncated || self.held.contains(path)
+    }
+}
+
+/// Enumerate the descendants of `root` WITHOUT writing, recording which already
+/// sit under a PROTECTED DACL before this entry's write lands.
+///
 /// Same walk rules as `propagate_grant` (reparse points are never followed,
-/// protected subtrees are not descended, cap bounded), so its cost is the
-/// other half of the one walk a propagate-able entry pays anyway.
+/// protected subtrees are not descended into) and the same cap - counted in
+/// objects VISITED. Counting what was FOUND instead would leave the normal case
+/// unbounded: a tree with no protected descendants keeps that counter at zero,
+/// so the walk would read a DACL for every object on every inheritable allow,
+/// before the grant is even written.
+///
+/// A child whose DACL cannot be read is recorded as held. It cannot be
+/// classified, and an unclassifiable child must not receive the grant; the cost
+/// is nil because `prepare_child` fails on the same object anyway.
 fn snapshot_protected_descendants(
     root: &std::path::Path,
     max_objects: usize,
-) -> std::collections::HashSet<String> {
-    let mut out: std::collections::HashSet<String> = std::collections::HashSet::new();
+) -> ProtectedSnapshot {
+    let mut snapshot = ProtectedSnapshot::default();
+    let mut visited = 0usize;
     let mut stack: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
         for item in rd.flatten() {
-            if out.len() >= max_objects {
-                return out;
+            if visited >= max_objects {
+                snapshot.truncated = true;
+                return snapshot;
             }
+            visited += 1;
             let Ok(ft) = item.file_type() else {
                 continue;
             };
             let path = item.path();
-            if is_protected_dacl(&path.to_string_lossy()) {
-                out.insert(path.to_string_lossy().to_string());
-                continue; // a protected subtree is not descended into
+            match is_protected_dacl(&path.to_string_lossy()) {
+                Some(false) => {}
+                // Protected, or unreadable and therefore unclassifiable: held.
+                Some(true) | None => {
+                    snapshot.held.insert(path.to_string_lossy().to_string());
+                    continue; // a protected subtree is not descended into
+                }
             }
             if ft.is_dir() && !ft.is_symlink() {
                 stack.push(path);
             }
         }
     }
-    out
+    snapshot
 }
 
 /// Does this object's DACL carry the PROTECTED control bit?
-fn is_protected_dacl(path_str: &str) -> bool {
+///
+/// `None` means "could not tell"; a refused read is not a "no". The caller picks
+/// which way to fail - the snapshot fails closed, `prepare_child` treats the
+/// object as unreadable and counts a failure.
+fn is_protected_dacl(path_str: &str) -> Option<bool> {
     unsafe {
         let path_w = HSTRING::from(path_str);
         let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -705,18 +764,26 @@ fn is_protected_dacl(path_str: &str) -> bool {
             &mut sd,
         );
         if r.is_err() {
-            // Unreadable = unknown, not protected-held: propagation treats a
-            // read failure as a write failure later, so this only widens the
-            // rule the walker already had.
-            return false;
+            return None;
         }
-        let mut control: u16 = 0;
-        let mut revision = 0u32;
-        let protected = GetSecurityDescriptorControl(sd, &mut control, &mut revision).is_ok()
-            && (control & SE_DACL_PROTECTED.0) != 0;
+        let protected = is_protected(sd);
         let _ = LocalFree(Some(HLOCAL(sd.0 as *mut _)));
         protected
     }
+}
+
+/// The PROTECTED control bit of an already-read security descriptor, or `None`
+/// when the control word itself cannot be read. One helper for the snapshot and
+/// for `prepare_child`, so the two cannot disagree about what "protected" means.
+fn is_protected(sd: PSECURITY_DESCRIPTOR) -> Option<bool> {
+    let mut control: u16 = 0;
+    let mut revision = 0u32;
+    unsafe {
+        if GetSecurityDescriptorControl(sd, &mut control, &mut revision).is_err() {
+            return None;
+        }
+    }
+    Some((control & SE_DACL_PROTECTED.0) != 0)
 }
 
 /// Journal the whole batch, then apply it (journal-before-apply at batch
@@ -1913,6 +1980,53 @@ mod propagation_tests {
         }
     }
 
+    /// The skip rule is a parameter, so it is pinned here instead of through the
+    /// kernel: the same protected child is skipped when the snapshot holds it,
+    /// rewritten when the snapshot says it was not protected before the write
+    /// (the kernel-stamped shape), and skipped again when the snapshot was
+    /// truncated, because an incomplete picture must not widen the grant.
+    #[test]
+    fn prepare_child_skips_only_what_the_snapshot_holds() {
+        let sid = make_sid(TEST_SID);
+        let base = tmp_tag("preheld");
+        let _guard = TempDir(base.clone());
+        let root = base.join("root");
+        let child = root.join("prot");
+        std::fs::create_dir_all(&child).unwrap();
+        protect_dir(child.to_string_lossy().as_ref());
+
+        let entry = test_entry(&root);
+        let mut batch: Vec<PendingChild> = Vec::new();
+
+        let mut held = ProtectedSnapshot::default();
+        held.held.insert(child.to_string_lossy().to_string());
+        assert!(
+            !prepare_child(&sid, &child, &entry, true, &mut batch, &held).unwrap(),
+            "a child the snapshot holds stays out of the grant"
+        );
+
+        let fresh = ProtectedSnapshot::default();
+        assert!(
+            prepare_child(&sid, &child, &entry, true, &mut batch, &fresh).unwrap(),
+            "protected after the snapshot: the entry's ACE repairs the stale inheritance"
+        );
+
+        let truncated = ProtectedSnapshot {
+            held: Default::default(),
+            truncated: true,
+        };
+        assert!(
+            !prepare_child(&sid, &child, &entry, true, &mut batch, &truncated).unwrap(),
+            "a truncated snapshot fails closed"
+        );
+
+        for staged in batch {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(staged.acl as *mut _)));
+            }
+        }
+    }
+
     #[test]
     fn propagation_respects_cap_and_reports_truncation() {
         let sid = make_sid(TEST_SID);
@@ -1933,7 +2047,7 @@ mod propagation_tests {
             &test_entry(&root),
             None,
             4,
-            &std::collections::HashSet::new(),
+            &ProtectedSnapshot::default(),
         );
         assert!(stats.truncated, "cap must report truncation: {stats:?}");
         assert_eq!(stats.applied, 4, "exactly the cap in applied writes");
