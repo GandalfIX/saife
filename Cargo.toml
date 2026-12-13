@@ -61,14 +61,15 @@ windows = { version = "0.62", features = [
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "io-util", "time", "sync"] }
 tokio-util = "0.7"
-ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 sha2 = "0.10"
-# L-L: used directly to wrap intermediate key bytes in `Zeroizing`. The
-# ed25519-dalek `zeroize` feature (pinned above) keeps the crate's own
-# ZeroizeOnDrop for the signing key. Note: in the currently resolved
-# ed25519-dalek 2.2.0 the feature is also activated transitively
-# (std -> alloc -> zeroize/alloc), but that is a resolution quirk, not a
-# guarantee - the explicit feature line is the guard.
+# L-L: used directly to wrap intermediate key bytes in `Zeroizing`.
+#
+# ed25519-dalek 3.0 has no `std` feature (the crate is `no_std`; allocation is
+# opt-in through `alloc`), and `default-features = false` also drops `fast`
+# (precomputed curve tables) and `zeroize`. `zeroize` is therefore listed
+# explicitly: it keeps the crate's own ZeroizeOnDrop for the signing key, and no
+# default feature can switch it on behind our back.
 zeroize = "1"
 subtle = "2"
 base64 = "0.22"
