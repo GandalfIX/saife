@@ -2295,13 +2295,6 @@ async fn respond_upstream_error(sock: &mut TcpStream, body: &str) {
 /// Handle one client connection: token gate, then either the CONNECT
 /// pipeline (D-1) or the /sandbox/* routing (D-4).
 async fn handle_conn(mut sock: TcpStream, ctx: Arc<ConnCtx>) -> Result<()> {
-    // S-3: measure WHO held this connection while the row still exists - a
-    // client can close between here and the decision, and a table lookup on a
-    // dead connection reads `unknown`. Evidence only: the value rides the
-    // audit leaves this connection produces and answers no decision itself.
-    // `(peer, local)`: the kernel table names the row from the CLIENT's side.
-    let owner =
-        crate::net::owner::SocketOwner::measure(sock.peer_addr().ok(), sock.local_addr().ok());
     // Read the request head (up to 8 KiB, terminated by \r\n\r\n). Bytes
     // past the terminator may be a request body — `head_end` keeps them
     // apart so the intent endpoints can read them.
@@ -2345,6 +2338,26 @@ async fn handle_conn(mut sock: TcpStream, ctx: Arc<ConnCtx>) -> Result<()> {
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
+
+    // S-3: measure WHO held this connection - after the request line, so the
+    // routing decision can skip it, and on a blocking thread, so the single
+    // worker keeps serving. The measurement runs on a connection the peer has
+    // NOT authenticated yet, so its cost must stay bounded: the image hash is
+    // size-capped and cached (`net::owner`).
+    //
+    // `/sandbox/*` connections emit facade leaves, which carry no owner field, so
+    // the dump and the hash would be thrown away. Their refusals record
+    // `unknown`, and that is honest: an unauthenticated control-plane probe is
+    // not a workload request.
+    //
+    // The row still exists here - the connection stays open until we answer,
+    // which is what makes the lookup possible at all. `(peer, local)`: the kernel
+    // table names the row from the CLIENT's side.
+    let owner = if target.starts_with("/sandbox/") {
+        crate::net::owner::SocketOwner::Unknown
+    } else {
+        crate::net::owner::measure_off_thread(sock.peer_addr().ok(), sock.local_addr().ok()).await
+    };
 
     // Token gate: the same session token guards CONNECT and every
     // /sandbox/* endpoint ([G-7, G-38]). This listener accepts exactly one

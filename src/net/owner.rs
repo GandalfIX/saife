@@ -71,9 +71,15 @@ impl SocketOwner {
         let (Some(client), Some(proxy)) = (client, proxy) else {
             return SocketOwner::Unknown;
         };
-        let rows = match client {
-            SocketAddr::V4(_) => tcp_rows(AF_INET, read_v4_rows),
-            SocketAddr::V6(_) => tcp_rows(AF_INET6, read_v6_rows),
+        // Both ends are canonicalized BEFORE the family is chosen: a dual-stack
+        // listener reports an IPv4 client as `::ffff:127.0.0.1`, whose row lives
+        // in the IPv4 table. Dispatching on the raw peer would read the wrong
+        // table and answer `unknown` for every IPv4 client, silently.
+        let client = canonical_peer(client);
+        let proxy = canonical_peer(proxy);
+        let rows = match table_family(client) {
+            AF_INET => tcp_rows(AF_INET, read_v4_rows),
+            _ => tcp_rows(AF_INET6, read_v6_rows),
         };
         classify(&rows, client, proxy)
     }
@@ -96,6 +102,22 @@ impl SocketOwner {
     }
 }
 
+/// `SocketOwner::measure` off the runtime thread.
+///
+/// The table dump, the process query and the image hash are blocking syscalls and
+/// file I/O, and the proxy runtime runs on a small fixed worker pool - doing them
+/// inline stalls every other request the session makes, including the workload's
+/// own.
+pub async fn measure_off_thread(
+    client: Option<SocketAddr>,
+    proxy: Option<SocketAddr>,
+) -> SocketOwner {
+    match tokio::task::spawn_blocking(move || SocketOwner::measure(client, proxy)).await {
+        Ok(owner) => owner,
+        Err(_) => SocketOwner::Unknown,
+    }
+}
+
 /// One row of the kernel TCP owner table, reduced to what the four-tuple
 /// match needs. The row's state is deliberately not carried (module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +125,27 @@ struct TcpRow {
     local: SocketAddr,
     remote: SocketAddr,
     pid: u32,
+}
+
+/// Collapse a v4-mapped IPv6 address to its IPv4 form. A dual-stack listener
+/// reports an IPv4 peer that way, and the row it belongs to is in the IPv4
+/// table.
+fn canonical_peer(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(std::net::IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        v4 => v4,
+    }
+}
+
+/// The kernel table an already-canonicalized peer belongs to.
+fn table_family(addr: SocketAddr) -> u32 {
+    match addr {
+        SocketAddr::V4(_) => AF_INET,
+        SocketAddr::V6(_) => AF_INET6,
+    }
 }
 
 /// Classify the rows against the connection's client-side four-tuple.
@@ -130,7 +173,7 @@ fn classify(rows: &[TcpRow], client: SocketAddr, proxy: SocketAddr) -> SocketOwn
 /// Resolve a PID to its process image path and hash the binary on disk.
 fn identify(pid: u32) -> OwnerIdentity {
     let real_path = process_image_path(pid);
-    let sha256 = real_path.as_deref().and_then(hash_file_hex);
+    let sha256 = real_path.as_deref().and_then(hash_file_cached);
     OwnerIdentity {
         pid,
         real_path,
@@ -183,6 +226,64 @@ fn hash_file_hex(path: &str) -> Option<String> {
         hex.push_str(&format!("{b:02x}"));
     }
     Some(hex)
+}
+
+/// A binary larger than this keeps its `real_path` and gets no digest. The
+/// measurement runs on a connection the peer has NOT authenticated yet, so it
+/// must not let a local process make the supervisor read an image of its
+/// choosing (a copy of an executable with a multi-GB overlay) to completion on
+/// every connect.
+const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How many digests to keep. A workload reconnects with the same image
+/// constantly, and re-hashing it each time bought nothing.
+const HASH_CACHE_CAPACITY: usize = 256;
+
+/// (path, size, mtime in nanos): a rebuilt binary has a new key and is hashed
+/// again, an unchanged one is served from the cache.
+type HashKey = (String, u64, u128);
+
+fn hash_cache() -> &'static std::sync::Mutex<std::collections::HashMap<HashKey, Option<String>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<HashKey, Option<String>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// `hash_file_capped` behind a bounded cache.
+///
+/// `None` ("too large" or "unreadable") is cached as well: an image above the cap
+/// must not be re-measured on every reconnect either.
+fn hash_file_cached(path: &str) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key: HashKey = (path.to_string(), meta.len(), mtime);
+    if let Ok(cache) = hash_cache().lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return hit.clone();
+    }
+    let value = hash_file_capped(path, meta.len(), MAX_HASH_BYTES);
+    if let Ok(mut cache) = hash_cache().lock() {
+        if cache.len() >= HASH_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(key, value.clone());
+    }
+    value
+}
+
+/// SHA256 of a file of `len` bytes when it is within `max_bytes`.
+fn hash_file_capped(path: &str, len: u64, max_bytes: u64) -> Option<String> {
+    if len > max_bytes {
+        return None;
+    }
+    hash_file_hex(path)
 }
 
 // --- kernel TCP table -------------------------------------------------------
@@ -301,24 +402,47 @@ fn ntohs(wire: u32) -> u16 {
     u16::from_be((wire & 0xFFFF) as u16)
 }
 
+/// The entry count of a table buffer, or `None` when the buffer cannot even hold
+/// the header.
+///
+/// Read through a slice: a `Vec<u8>` has alignment 1 and nothing guarantees the
+/// first four bytes exist, so taking `&*buf.as_ptr().cast::<MibTcpTableOwnerPid>()`
+/// here would be unsound - and unsound BEFORE the length check that is supposed
+/// to protect the walk.
+fn entry_count(buf: &[u8]) -> Option<usize> {
+    let head: [u8; 4] = buf.get(..4)?.try_into().ok()?;
+    Some(u32::from_ne_bytes(head) as usize)
+}
+
+/// Total bytes the header plus `count` rows of `stride` occupy, when the buffer
+/// is at least that long.
+fn table_len(buf_len: usize, header: usize, count: usize, stride: usize) -> Option<usize> {
+    let total = header.checked_add(count.checked_mul(stride)?)?;
+    (total <= buf_len).then_some(total)
+}
+
 fn read_v4_rows(buf: &[u8]) -> Vec<TcpRow> {
-    // SAFETY: the buffer is the table the API just filled; the header's entry
-    // count bounds the walk below, so a truncated or lying buffer reads at
-    // most the rows its own count claims. `first_row` is a real struct field
-    // (the table header carries the count at offset 0), so `addr_of!` points
-    // at the actual first row - pointer arithmetic from the buffer start
-    // would be wrong by the header's own size.
-    let table = unsafe { &*(buf.as_ptr().cast::<MibTcpTableOwnerPid>()) };
-    if buf.len() < 4 + table.num_entries as usize * std::mem::size_of::<MibTcpRowOwnerPid>() {
-        // A truncated table would let the walk read past the buffer. Treat
-        // the whole family as unreadable rather than trusting some rows.
+    let header = std::mem::offset_of!(MibTcpTableOwnerPid, first_row);
+    let stride = std::mem::size_of::<MibTcpRowOwnerPid>();
+    let Some(count) = entry_count(buf) else {
+        return Vec::new();
+    };
+    // A truncated table would let the walk read past the buffer. Treat the whole
+    // family as unreadable rather than trusting some of its rows.
+    if table_len(buf.len(), header, count, stride).is_none() {
         return Vec::new();
     }
-    (0..table.num_entries as usize)
+    (0..count)
         .map(|i| {
-            // SAFETY: row i is inside the buffer as long as the count is
-            // honest; the count is bounded again here.
-            let row = unsafe { &*std::ptr::addr_of!(table.first_row).add(i) };
+            // SAFETY: `table_len` proved row i ends inside `buf`; the read is
+            // unaligned because the buffer carries no alignment guarantee.
+            let row = unsafe {
+                std::ptr::read_unaligned(
+                    buf.as_ptr()
+                        .add(header + i * stride)
+                        .cast::<MibTcpRowOwnerPid>(),
+                )
+            };
             TcpRow {
                 local: SocketAddr::from((
                     std::net::Ipv4Addr::from(u32::from_be(row.local_addr)),
@@ -335,15 +459,27 @@ fn read_v4_rows(buf: &[u8]) -> Vec<TcpRow> {
 }
 
 fn read_v6_rows(buf: &[u8]) -> Vec<TcpRow> {
-    // SAFETY: same contract as `read_v4_rows`; the v6 row is larger, so the
-    // walk is written against ITS stride, not the v4 one.
-    let table = unsafe { &*(buf.as_ptr().cast::<MibTcp6TableOwnerPid>()) };
-    if buf.len() < 4 + table.num_entries as usize * std::mem::size_of::<MibTcp6RowOwnerPid>() {
+    // Same contract as `read_v4_rows`; the v6 row is larger, so the walk is
+    // written against ITS stride, not the v4 one.
+    let header = std::mem::offset_of!(MibTcp6TableOwnerPid, first_row);
+    let stride = std::mem::size_of::<MibTcp6RowOwnerPid>();
+    let Some(count) = entry_count(buf) else {
+        return Vec::new();
+    };
+    if table_len(buf.len(), header, count, stride).is_none() {
         return Vec::new();
     }
-    (0..table.num_entries as usize)
+    (0..count)
         .map(|i| {
-            let row = unsafe { &*std::ptr::addr_of!(table.first_row).add(i) };
+            // SAFETY: `table_len` proved row i ends inside `buf`; unaligned read
+            // for the same reason as the v4 walk.
+            let row = unsafe {
+                std::ptr::read_unaligned(
+                    buf.as_ptr()
+                        .add(header + i * stride)
+                        .cast::<MibTcp6RowOwnerPid>(),
+                )
+            };
             TcpRow {
                 local: SocketAddr::from((
                     std::net::Ipv6Addr::from(row.local_addr),
@@ -497,5 +633,78 @@ mod tests {
             serde_json::json!("identified"),
             "audit shape for the identified case"
         );
+    }
+
+    /// A v4-mapped IPv6 peer is an IPv4 peer: the family must be chosen from the
+    /// canonical address, or a dual-stack listener reads the IPv6 table for an
+    /// IPv4 client and answers `unknown` forever.
+    #[test]
+    fn a_v4_mapped_peer_is_canonicalized_before_the_family_is_chosen() {
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:41234".parse().unwrap();
+        let plain: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert_eq!(canonical_peer(mapped), plain);
+        assert_eq!(table_family(canonical_peer(mapped)), AF_INET);
+        // A real v6 peer keeps its family.
+        let v6: SocketAddr = "[::1]:41234".parse().unwrap();
+        assert_eq!(canonical_peer(v6), v6);
+        assert_eq!(table_family(v6), AF_INET6);
+    }
+
+    /// The table header is read through a slice and the rows through
+    /// `read_unaligned`: a short or misaligned buffer must yield no rows, never a
+    /// reference past its end.
+    #[test]
+    fn table_rows_are_read_without_trusting_the_buffer() {
+        assert_eq!(entry_count(&[]), None);
+        assert_eq!(entry_count(&[1, 0, 0]), None);
+        assert_eq!(entry_count(&[1, 0, 0, 0]), Some(1));
+
+        let stride = std::mem::size_of::<MibTcpRowOwnerPid>();
+        let header = std::mem::offset_of!(MibTcpTableOwnerPid, first_row);
+
+        // A count that does not fit the buffer: unreadable, not partially trusted.
+        let mut lying = vec![0u8; 4];
+        lying[0] = 9; // claims nine rows in a four-byte buffer
+        assert!(read_v4_rows(&lying).is_empty());
+
+        // One honest row, at a deliberately ODD offset (align 1).
+        let mut buf = vec![0u8; 1 + header + stride];
+        buf[1..5].copy_from_slice(&1u32.to_ne_bytes());
+        let row_bytes = &mut buf[1 + header..1 + header + stride];
+        // The table stores the port in its low half in NETWORK byte order, so a
+        // 16-bit big-endian value is what a DWORD here carries.
+        let wire_port = |port: u16| (port.to_be() as u32).to_ne_bytes();
+        row_bytes[4..8].copy_from_slice(&0x0100_a8c0u32.to_ne_bytes()); // 192.168.0.1
+        row_bytes[8..12].copy_from_slice(&wire_port(8080));
+        row_bytes[12..16].copy_from_slice(&0x0100_a8c0u32.to_ne_bytes()); // 192.168.0.1
+        row_bytes[16..20].copy_from_slice(&wire_port(80));
+        row_bytes[20..24].copy_from_slice(&4242u32.to_ne_bytes()); // owning PID
+
+        let rows = read_v4_rows(&buf[1..]);
+        assert_eq!(rows.len(), 1, "one honest row at an unaligned offset");
+        assert_eq!(rows[0].pid, 4242);
+        assert_eq!(rows[0].local.to_string(), "192.168.0.1:8080");
+        assert_eq!(rows[0].remote.to_string(), "192.168.0.1:80");
+    }
+
+    /// A binary above the cap is reported without a digest instead of being read
+    /// to completion on an unauthenticated connection.
+    #[test]
+    fn a_binary_above_the_cap_is_not_hashed() {
+        let dir = std::env::temp_dir().join(format!("saife-hashcap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image.bin");
+        std::fs::write(&path, b"0123456789ab").unwrap();
+        let path = path.to_string_lossy().to_string();
+
+        assert!(
+            hash_file_capped(&path, 12, 4).is_none(),
+            "12 bytes over a 4-byte cap: no digest"
+        );
+        let digest = hash_file_capped(&path, 12, 4096).expect("within the cap");
+        assert_eq!(digest.len(), 64, "lowercase sha256 hex: {digest}");
+        // Cached: the second call must not re-read the file.
+        assert_eq!(hash_file_cached(&path), Some(digest));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
