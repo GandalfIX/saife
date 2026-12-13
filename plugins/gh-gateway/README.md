@@ -52,9 +52,18 @@ and refuses to serve with `gh_executable_not_found` when nothing resolves,
 instead of spawning a bare name a file in the plugin directory could shadow.
 
 The policy file is read at session start from `%USERPROFILE%\.saife\gh-gateway.json`
-(override with the manifest's `config.policy_file`). A missing, broken or partly
-invalid file means **zero verbs**, never a crash: `/status` reports `verbs: 0`
-and every call answers `403 verb_not_declared` naming the verb.
+(override with the manifest's `config.policy_file`). **That path and no other** —
+a copy sitting inside the plugin directory is never read, and the sidecar's
+startup line names the file it did read. Unknown keys are refused, like the
+manifest's `deny_unknown_fields`, so a typo (`aegs` for `args`) is an error
+rather than a setting that silently does nothing.
+
+A policy that yields no usable verb — missing file, bad JSON, one invalid entry —
+**refuses the session**: the plugin never becomes healthy, `saife run` exits with
+a line naming the plugin, and the sidecar's log carries `policy_unusable` with the
+path and the first problem. A healthy sidecar that answers `403` to every call
+would leave the workload guessing, which is the failure this project exists to
+prevent.
 
 ## Store the token
 
@@ -101,6 +110,10 @@ stored token.
 | `timeout_s` | Per-call budget, 1–600, default 120. |
 | `concurrent` | In-flight calls, 1–16, default 4. Over-cap is a named `503`, never a queue. |
 | `host` | `GH_HOST` for GitHub Enterprise Server. Absent means `github.com`. |
+
+Those keys are the whole set; anything else is refused. There are no default
+arguments: `args` belongs to the call, so one policy serves `pr list --limit 20`
+and `pr view 60 --json reviews` without baking either into the file.
 
 The policy is accepted **whole or not at all**. One invalid entry refuses every
 verb, because partial acceptance is how an operator declares twelve verbs, gets

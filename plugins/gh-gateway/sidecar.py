@@ -98,6 +98,14 @@ ARG_RE = re.compile(r"^[A-Za-z0-9@._,:=/+*-]{1,200}\Z")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}\Z")
 HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,253}\Z")
 
+# The complete key set, refused like the manifest's `deny_unknown_fields`. A
+# policy is a security control that an operator edits by hand, so a misspelled
+# key has to be an error: silently ignoring `aegs` (a real one) leaves the file
+# reading like it carries default arguments and the call behaving as if it does
+# not.
+POLICY_KEYS = ("verbs", "repos", "workspace", "max_output_mb", "timeout_s",
+               "concurrent", "host")
+
 # Flags that decide WHERE a call goes. Allowed through, they turn the `repos`
 # allow-list into a suggestion: `gh pr list --repo other/private` reads another
 # repository with the same token.
@@ -168,6 +176,11 @@ def validate_policy(data: object) -> tuple[dict, list[str]]:
         return empty, ["policy must be a JSON object"]
     problems: list[str] = []
 
+    unknown = sorted(set(data) - set(POLICY_KEYS))
+    if unknown:
+        problems.append("unknown key(s) " + ", ".join(repr(k) for k in unknown)
+                        + "; accepted keys are " + ", ".join(POLICY_KEYS))
+
     verbs = data.get("verbs")
     if not isinstance(verbs, list) or not verbs:
         problems.append("verbs must be a non-empty list of gh subcommand paths")
@@ -230,26 +243,50 @@ def validate_policy(data: object) -> tuple[dict, list[str]]:
              "concurrent": concurrent}, [])
 
 
-def load_policy(path: str | None = None) -> dict:
-    """Read the policy file; a missing or broken file means NO verbs, not a crash."""
+def load_policy(path: str | None = None) -> tuple[dict, list[str], str]:
+    """Read the policy file; returns (policy, problems, the path it read).
+
+    A missing or broken file means NO verbs, not a crash - and `main` then
+    refuses to serve, naming this path. The path is returned so the refusal and
+    the startup line can quote the file that was actually read: an operator who
+    edited a different copy (the one inside the plugin directory, say) otherwise
+    sees a healthy sidecar and a 403 per call with no clue which file won.
+    """
     if path is None:
         if not POLICY_FILE:
-            print(f"sidecar[{MOUNT}]: no policy file configured; every verb is refused",
-                  file=sys.stderr)
-            return validate_policy({})[0]
+            print(f"sidecar[{MOUNT}]: no policy file configured "
+                  f"(SIDECAR_CFG_POLICY_FILE is empty)", file=sys.stderr)
+            policy, problems = validate_policy({})
+            return policy, problems, ""
         path = expand_env(POLICY_FILE)
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError) as exc:
         print(f"sidecar[{MOUNT}]: policy file unusable ({path}): {exc}", file=sys.stderr)
-        return validate_policy({})[0]
-    policy, _problems = validate_policy(data)
-    return policy
+        policy, problems = validate_policy({})
+        return policy, problems, path
+    policy, problems = validate_policy(data)
+    return policy, problems, path
 
 
-POLICY = load_policy()
+POLICY, POLICY_PROBLEMS, POLICY_PATH = load_policy()
 EXEC_PERMITS = threading.BoundedSemaphore(POLICY["concurrent"])
+
+
+def startup_refusal(policy: dict, problems: list[str], path: str) -> str | None:
+    """Why this sidecar must not serve, or None.
+
+    A plugin that can serve no declared verb is a misconfiguration, and starting
+    anyway turns it into a healthy-looking sidecar that answers `403` to every
+    call - the workload learns nothing and the operator has to guess. The health
+    gate is the one moment the supervisor can refuse the session and print a
+    reason, so refuse here.
+    """
+    if policy.get("verbs"):
+        return None
+    why = problems[0] if problems else "no verb is declared"
+    return f"policy_unusable: {why} (policy file: {path or '<unset>'})"
 
 
 def gh_config_dir() -> str:
@@ -704,9 +741,13 @@ def main() -> int:
     if not PORT:
         print("sidecar: SIDECAR_PORT not set", file=sys.stderr)
         return 2
+    refusal = startup_refusal(POLICY, POLICY_PROBLEMS, POLICY_PATH)
+    if refusal:
+        print(f"sidecar: {refusal}; refusing to start", file=sys.stderr)
+        return 2
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"sidecar[{MOUNT}]: listening on 127.0.0.1:{PORT}, "
-          f"{len(POLICY['verbs'])} verb(s) declared, "
+          f"{len(POLICY['verbs'])} verb(s) declared in {POLICY_PATH}, "
           f"credential {'present' if CREDENTIAL else 'MISSING'}", file=sys.stderr)
     try:
         server.serve_forever()

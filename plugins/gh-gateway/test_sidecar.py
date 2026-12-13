@@ -318,8 +318,11 @@ class PolicyIsValidatedAtLoad(unittest.TestCase):
 
     def test_a_missing_file_means_zero_verbs_rather_than_a_crash(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            got = sidecar.load_policy(str(Path(tempfile.gettempdir()) / "no-such-policy.json"))
-        self.assertEqual(got["verbs"], [])
+            policy_, problems, path = sidecar.load_policy(
+                str(Path(tempfile.gettempdir()) / "no-such-policy.json"))
+        self.assertEqual(policy_["verbs"], [])
+        self.assertTrue(problems, "the reason must travel with the empty policy")
+        self.assertTrue(path.endswith("no-such-policy.json"), path)
 
     def test_a_broken_file_means_zero_verbs(self):
         tmp = Path(tempfile.mkdtemp(prefix="saife-gh-policy-"))
@@ -327,8 +330,32 @@ class PolicyIsValidatedAtLoad(unittest.TestCase):
         broken = tmp / "policy.json"
         broken.write_text("{not json", encoding="utf-8")
         with contextlib.redirect_stderr(io.StringIO()):
-            got = sidecar.load_policy(str(broken))
+            policy_, problems, path = sidecar.load_policy(str(broken))
+        self.assertEqual(policy_["verbs"], [])
+        self.assertTrue(problems)
+        self.assertEqual(path, str(broken))
+
+    def test_an_unknown_key_refuses_the_whole_policy(self):
+        # A policy is a security control edited by hand, so a typo is an error.
+        # `aegs` for `args` reads like it carries default arguments; ignoring it
+        # would leave the operator believing the calls look like the file.
+        got, problems = self._validate({"verbs": ["pr list"],
+                                        "aegs": ["60", "--json", "reviews"]})
+        self.assertTrue(problems)
+        self.assertIn("aegs", problems[0])
         self.assertEqual(got["verbs"], [])
+
+    def test_startup_refusal_names_the_file_it_read(self):
+        _policy, problems = self._validate({"verbs": [],
+                                            "repos": ["acme/app"]})
+        why = sidecar.startup_refusal({"verbs": []}, problems, r"C:\x\gh-gateway.json")
+        self.assertIsNotNone(why)
+        self.assertIn("policy_unusable", why)
+        self.assertIn(r"C:\x\gh-gateway.json", why,
+                      "the operator must learn WHICH file was read")
+        self.assertIn("verbs", why, "and the first reason")
+        self.assertIsNone(sidecar.startup_refusal({"verbs": ["pr list"]}, [], "p"),
+                          "a usable policy serves")
 
 
 class GhBinaryIsResolvedAtStartup(unittest.TestCase):
@@ -365,6 +392,20 @@ class GhBinaryIsResolvedAtStartup(unittest.TestCase):
             self.assertEqual(sidecar.main(), 2, "a sidecar that cannot spawn gh must not serve")
         self.assertIn("gh_executable_not_found", err.getvalue(),
                       "the refusal must be a NAMED startup error")
+
+    def test_main_refuses_to_serve_a_policy_with_no_verb(self):
+        # A healthy plugin that answers 403 to everything is the failure mode the
+        # health gate exists to catch: refuse the session and say why.
+        err = io.StringIO()
+        with mock.patch.object(sidecar, "POLICY", policy(verbs=[])), \
+                mock.patch.object(sidecar, "POLICY_PROBLEMS", ["verbs must be ..."]), \
+                mock.patch.object(sidecar, "POLICY_PATH", r"C:\x\gh-gateway.json"), \
+                mock.patch.object(sidecar, "PORT", 5999), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(sidecar.main(), 2)
+        message = err.getvalue()
+        self.assertIn("policy_unusable", message)
+        self.assertIn(r"C:\x\gh-gateway.json", message)
 
     def test_the_spawn_uses_the_resolved_absolute_binary(self):
         absolute = "C:/Program Files/GitHub CLI/gh.exe"
