@@ -565,6 +565,18 @@ def run_gh(verb: str, repo: str | None, args: list, stdin: bytes,
                 hint = ("credential_rejected: GitHub refused the stored token; "
                         "rotate it with `saife secret set gh-gateway GITHUB_TOKEN`: ")
                 return 502, (hint + detail).encode()[:8192], meta
+            # A token that authenticates but may not WRITE is a different fault
+            # with a different fix, and `gh` says it in a GraphQL error rather
+            # than a 401. Name it, or the operator rotates a token that is fine.
+            if ("resource not accessible" in lowered
+                    or "not accessible by personal access token" in lowered
+                    or "must have push access" in lowered):
+                meta["outcome"] = "token_scope_insufficient"
+                hint = ("token_scope_insufficient: the token authenticated but may not "
+                        "perform this action; for a fine-grained PAT grant the permission "
+                        "this verb needs (e.g. Pull requests: Read and write) and select "
+                        "the repository: ")
+                return 502, (hint + detail).encode()[:8192], meta
             meta["outcome"] = "gh_failed"
             return 502, f"gh exit {returncode}: {detail}".encode()[:8192], meta
         return 200, bytes(out), meta

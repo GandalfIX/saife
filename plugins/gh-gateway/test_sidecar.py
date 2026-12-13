@@ -482,6 +482,14 @@ class FakeProc:
             self.returncode = 4
             self.stderr.write(b"gh: Bad credentials (HTTP 401)\r\n")
             self.stderr.flush()
+        if self.mode == "scope":
+            # gh authenticated and GitHub refused the WRITE: exit 1 and a GraphQL
+            # error, with no 401 anywhere in it.
+            self.returncode = 1
+            self.stderr.write(b"failed to create review: GraphQL: Resource not "
+                              b"accessible by personal access token "
+                              b"(addPullRequestReview)\r\n")
+            self.stderr.flush()
         FakeProc.instances.append(self)
 
     def kill(self):
@@ -612,6 +620,19 @@ class ExecPath(unittest.TestCase):
         self.assertIn(b"saife secret set gh-gateway GITHUB_TOKEN", body,
                       "the operator must be told how to fix it")
         self.assertIn(b"Bad credentials", body, "gh's own error is surfaced")
+
+    def test_a_token_without_the_needed_scope_is_a_named_502(self):
+        # gh authenticates, GitHub refuses the WRITE, and the message is a GraphQL
+        # error rather than a 401 - the fix is a permission, not a new token.
+        with HttpFixture({"verbs": ["pr review"]}, mode="scope") as fx:
+            code, body = fx.post({"verb": "pr review", "repo": "acme/app",
+                                  "args": ["60", "--comment", "--body-file", "-"]})
+        self.assertEqual(code, 502)
+        self.assertIn(b"token_scope_insufficient", body)
+        self.assertIn(b"Pull requests: Read and write", body,
+                      "the refusal must name the permission to grant")
+        self.assertIn(b"Resource not accessible", body, "gh's own error is surfaced")
+        self.assertEqual(fx.audit[-1]["outcome"], "token_scope_insufficient")
 
     def test_a_verb_outside_the_policy_is_403_and_audited(self):
         with HttpFixture() as fx:
