@@ -174,6 +174,16 @@ field.
   two AppContainer-ACE recovery scripts that used to sit in `tests/` - they are host repairs, not
   tests, and nothing in the suite calls them.
 
+### Fixed
+
+- **A relayed facade body above 4 KiB was truncated.** `read_body` carried one shared 4 KiB cap
+  (the intent API's budget) and the facade path used it while checking `Content-Length` against
+  `MAX_FACADE_BODY` (1 MiB). The over-size refusal therefore never fired and the sidecar received a
+  half-decoded frame: a `gh pr review --body-file -` body above ~3.9 KiB answered `400 body must
+  be JSON` instead of reaching GitHub. The cap is now the caller's — 4 KiB for the intent
+  endpoints, 1 MiB for the relay — with a regression test that fails on the shared constant
+  (measured before the fix: 4096 bytes relayed, 8196 truncated).
+
 ## [0.6.0] - 2026-11-12
 
 The release that turns the credential deny list from one hard-coded opinion into a **classified

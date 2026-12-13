@@ -196,6 +196,9 @@ log, in an error body, or in `/status`.
 
 ## Limits
 
+* **Request body: 1 MiB** (`MAX_FACADE_BODY`, enforced before the sidecar is
+  reached). `stdin` travels inside that budget, so it is a control plane — a body
+  for `--body-file -`, never a file upload. Past the cap the relay answers `413`.
 * **`git` is out of scope.** `git push`, `git fetch` and `gh pr checkout` are not
   `gh` verbs and would spawn a second binary with a different credential channel
   (`credential.helper`). Use the `http-gateway` route to `https://github.com` for

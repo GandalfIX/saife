@@ -6547,6 +6547,45 @@
         );
     }
 
+    /// The relay reads what it advertises. A body above the intent endpoint's
+    /// 4 KiB reader must arrive whole: that cap used to be shared by both
+    /// readers, so a large declared body reached the sidecar truncated and the
+    /// sidecar answered "body must be JSON" for a request the manifest had
+    /// declared (measured through the gh-gateway `stdin` path: 4096 bytes
+    /// relayed, 6000 truncated).
+    #[test]
+    fn a_body_above_the_intent_cap_reaches_the_sidecar_whole() {
+        let body: &'static str =
+            Box::leak(format!("{{\"stdin\":\"{}\"}}", "x".repeat(8 * 1024)).into_boxed_str());
+        let (sidecar_port, seen) = fake_sidecar_with_body("accepted");
+        let (dialog, _calls) = recording_dialog(Ok(deny_once_result()));
+        let t = t36_setup("facade-post-large", &[], &[], dialog);
+        let mut target = facade_target("fake", sidecar_port, "facadetoken");
+        target.operations.push(crate::plugin::Operation {
+            method: "POST".into(),
+            path: "/exec".into(),
+        });
+        t.handle.ctx.facade.insert(target).unwrap();
+
+        let request = format!(
+            "POST http://fake.sandbox.invalid/exec HTTP/1.1\r\n{}Content-Length: {}\r\n\r\n{}",
+            auth_header(),
+            body.len(),
+            body
+        );
+        let resp = exchange(t.port, &request);
+        assert!(resp.starts_with("HTTP/1.0 200 OK"), "the relay must answer: {resp}");
+
+        let seen = seen.lock().unwrap();
+        let got = seen.first().expect("the sidecar must have been dialled");
+        assert!(
+            got.ends_with(body),
+            "a body past the intent cap must arrive verbatim: sent {} bytes, the sidecar saw {}",
+            body.len(),
+            got.len()
+        );
+    }
+
     /// The declaration is the control: a method the manifest does not list is refused
     /// even though the transport now relays whatever *is* listed.
     #[test]
@@ -7902,11 +7941,11 @@
         let head = "POST /x HTTP/1.1\r\nContent-Length: 4\r\n\r\n";
         // Bounded like the sibling below: a reader that keeps waiting for bytes
         // past the declared body must fail the test, not hang the suite.
-        let body = timeout(Duration::from_secs(2), read_body(&mut sock, head, b""))
+        let body = timeout(Duration::from_secs(2), read_body(&mut sock, head, b"", INTENT_BODY_CAP))
             .await
             .expect("the declared four bytes must be read without waiting");
         assert_eq!(body, b"BODY".to_vec(), "the declared four bytes are read");
-        let seeded = timeout(Duration::from_secs(2), read_body(&mut sock, head, b"ABCD"))
+        let seeded = timeout(Duration::from_secs(2), read_body(&mut sock, head, b"ABCD", INTENT_BODY_CAP))
             .await
             .expect("a leftover seeds the body; no read happens");
         assert_eq!(seeded, b"ABCD".to_vec(), "a leftover seeds the body, no read");
