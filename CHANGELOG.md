@@ -31,7 +31,38 @@ minor release may break the profile schema; the error message names the fix.
   rather than dropped, never as "allowed nothing". The long-standing `running` field is gone:
   nothing measured it and it always said `false`.
 
+### Security
+
+- **The three `serde_json` advisories and the `url` advisory are gone.** The lock pinned
+  `serde_json` 1.0.154 and `url` 2.5.8, and the supply-chain gate refused both: a `RawValue`
+  deserialized out of a `Map` skipped JSON validation (RUSTSEC-2026-0649), a crafted
+  `$serde_json::private::RawValue` input bypassed the nesting limit and overflowed the stack
+  (RUSTSEC-2026-0650), a `bool` map key with a non-ASCII first byte produced a non-UTF-8 error
+  message (RUSTSEC-2026-0659), and `Url::origin()` recursed once per `blob:` prefix until the
+  stack died (RUSTSEC-2026-0592). The first two matter here because profile and manifest JSON
+  are untrusted input; the lock now carries `serde_json` 1.0.157 and `url` 2.5.9.
+- **The signature stack is on `curve25519-dalek` 5.1.0**, through `ed25519-dalek` 3.0.0, which
+  closes RUSTSEC-2026-0620 (a scalar-multiplication bug in the AVX-512 backend). Only a nightly
+  build with that backend was affected, and no release was ever built that way, but the gate
+  refuses the advisory and 4.1.3 has no fix inside its own major version. `ed25519-dalek` 3 has
+  no `std` feature (the crate is `no_std`, allocation is opt-in), so the dependency line names
+  `zeroize` explicitly: that feature is what keeps the crate's own `ZeroizeOnDrop` on the
+  signing key, and no default feature can switch it on now that `std` is gone.
+
 ### Changed
+
+- **`chrono` is the one advisory that stays, and `deny.toml` now says why.** It is unmaintained
+  in every version (RUSTSEC-2026-0543) and arrives only through the exact-pinned `mxc-sdk` 1.0.1;
+  this project has no direct `chrono` use - `src/main.rs` formats its own timestamps to avoid the
+  dependency. There is no version to move to and no way to drop it from here, so it carries a
+  written ignore that names the exit condition (an `mxc-sdk` bump that leaves `chrono`).
+- **Dependencies refreshed, and the console-colour pair is held back on purpose.** The lock moves
+  to the current patch releases (`tokio` 1.54.2, `clap` 4.6.10, `serde`/`serde_core`/
+  `serde_derive` 1.0.230, `serde_json` 1.0.157, `url` 2.5.9, `sha2` 0.11.3, `socket2` 0.6.7,
+  `zeroize` 1.9.2, and thirty more). `serde` 1.0.229 and `pin-project-lite` 0.2.17 were yanked,
+  which `yanked = "deny"` also refused. `anstyle-query` 1.1.6 and `anstyle-wincon` 3.0.12 are
+  pinned back to 1.1.5 / 3.0.11: their next patch pulls a second `windows-sys` generation
+  (0.101 beside 0.61) for console-colour output, and the duplicate-version policy refuses that.
 
 - **`cargo-mutants` installs without `--locked`, so it builds on ARM64.** The lockfile
   `cargo-mutants` 27.1.0 publishes still pins `fs2` 0.4.0 and `jobserver` 0.1.0, which

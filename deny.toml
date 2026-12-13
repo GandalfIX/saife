@@ -23,7 +23,15 @@ targets = [
 # this policy wants.)
 yanked = "deny"
 # Every ignored advisory carries a written reason and is re-reviewed on each bump.
-ignore = []
+ignore = [
+    # chrono is unmaintained (RUSTSEC-2026-0543, all versions). This project has no
+    # direct chrono use - src/main.rs formats timestamps itself precisely to avoid
+    # the dependency - and the crate arrives only through mxc-sdk 1.0.1, which is
+    # exact-pinned and published by the backend we do not own. There is no version
+    # to move to and no way to remove it from here. Re-check on every mxc-sdk bump
+    # and drop this entry when mxc-sdk leaves chrono.
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 # Everything in Cargo.lock today is permissive; this list is the union of the SPDX
@@ -64,18 +72,19 @@ wildcards = "deny"
 # developer who hits it).
 deny = []
 skip = [
-    # The mxc-sdk build chain (sha2 0.11 -> digest 0.11) duplicates the crypto
-    # generation our signing path pins (sha2 0.10 -> digest 0.10). sha2 0.10 is a
-    # direct dependency; 0.11 is only a build dependency of mxc-sdk and neither
-    # side can move.
-    { crate = "block-buffer@0.12.1", reason = "build dep of mxc-sdk (via digest 0.11); our side pins 0.10" },
-    { crate = "cpufeatures@0.3.1", reason = "build dep of mxc-sdk (via sha2 0.11); our side pins 0.2" },
-    { crate = "crypto-common@0.2.2", reason = "build dep of mxc-sdk (via digest 0.11); our side pins 0.1" },
-    { crate = "digest@0.11.3", reason = "build dep of mxc-sdk (via sha2 0.11); our side pins 0.10" },
-    { crate = "sha2@0.11.1", reason = "build dep of mxc-sdk; our signing path pins sha2 0.10" },
+    # ed25519-dalek 3.0 carries the sha2 0.11 / digest 0.11 generation, and so does
+    # mxc-sdk's build chain. Our session-signing path pins sha2 0.10 directly.
+    # Moving the audit chain's hashing to 0.11 is a separate, security-reviewed
+    # change, not a dependency refresh - so both generations stay and are named
+    # here until that change lands.
+    { crate = "block-buffer@0.12.2", reason = "sha2 0.11 / digest 0.11 generation (ed25519-dalek 3, mxc-sdk build chain); our signing path pins 0.10" },
+    { crate = "cpufeatures@0.3.2", reason = "sha2 0.11 / curve25519-dalek 5.1 generation (ed25519-dalek 3, mxc-sdk build chain); our side pins 0.2" },
+    { crate = "crypto-common@0.2.2", reason = "sha2 0.11 / digest 0.11 generation (ed25519-dalek 3, mxc-sdk build chain); our signing path pins 0.1" },
+    { crate = "digest@0.11.3", reason = "sha2 0.11 generation (ed25519-dalek 3, mxc-sdk build chain); our signing path pins 0.10" },
+    { crate = "sha2@0.11.3", reason = "ed25519-dalek 3 hashes with sha2 0.11 and mxc-sdk's build chain wants it; our signing path pins sha2 0.10" },
     # mxc-sdk and its build chain (tempfile, uuid) sit on getrandom 0.4; our
     # tree (ring) is on 0.2. Exact-pinned SDK, not movable from here.
-    { crate = "getrandom@0.4.3", reason = "mxc-sdk build chain (tempfile, uuid); ring pins 0.2" },
+    { crate = "getrandom@0.4.4", reason = "mxc-sdk build chain (tempfile, uuid); ring pins 0.2" },
     # syn 2 is required by the windows 0.62 proc-macro crates and tokio-macros;
     # syn 3 is what clap/serde/thiserror derive on. Neither generation can go.
     { crate = "syn@2.0.119", reason = "required by windows 0.62 / tokio-macros proc-macros; the rest of the tree is on syn 3" },
