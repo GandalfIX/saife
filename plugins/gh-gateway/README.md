@@ -78,9 +78,10 @@ saife secret list
 ```
 
 The namespace is the **plugin** name (`gh-gateway`), not the mount (`gh`). The
-manifest declares the secret as `required`, so a session asked for this plugin
-with no stored value refuses at launch (`secret_missing{gh-gateway/GITHUB_TOKEN}`,
-exit 5) instead of starting a capability that cannot work.
+manifest declares `GITHUB_TOKEN` as an optional default: a policy may name a
+different secret (`"credential": "ACME_TOKEN"`), which the sidecar reads from the
+same namespace. A session whose resolved credential has no value refuses to start
+(`credential_missing`), instead of serving calls that cannot work.
 
 The child `gh` process gets a **plugin-private `GH_CONFIG_DIR`**
 (`%LOCALAPPDATA%\saife\gh-gateway\ghconfig`), so your own `gh auth login` state
@@ -142,7 +143,7 @@ Answers: `200` with stdout; `502` with `gh`'s stderr (`credential_rejected` when
 GitHub refused the token, `gh_failed` for any other non-zero exit, `output_cap`,
 `client_gone`, `gh_not_found`); `403` for an undeclared verb, repo or target
 override; `400` for a malformed verb, argument or frame; `503` for
-`gh_token_missing` or `sidecar_busy`; `401` for a caller that bypassed the proxy.
+`credential_missing` or `sidecar_busy`; `401` for a caller that bypassed the proxy.
 
 Examples:
 
@@ -197,92 +198,55 @@ Arguments travel as a digest: a reviewer correlates calls, and the log never
 becomes a copy of what the agent read or wrote. The token never appears in the
 log, in an error body, or in `/status`.
 
-## Two sessions, two repositories
+## One plugin, two sessions, two repositories
 
-One policy file cannot serve two sessions that must see different repositories: the
-policy path and the secret namespace are both keyed by the **plugin name**
-(`saife/<plugin>/<NAME>`), and a session has no way to override either. The mount,
-however, is a separate field — so the shape is *one plugin copy per repository set,
-all answering on the same mount*:
-
-```
-%USERPROFILE%\.saife\plugins\gh-acme\plugin.json     "name": "gh-acme",  "mount": "gh"
-%USERPROFILE%\.saife\plugins\gh-acme\...             config: gh-acme.json
-%USERPROFILE%\.saife\plugins\gh-other\plugin.json    "name": "gh-other", "mount": "gh"
-%USERPROFILE%\.saife\plugins\gh-other\...            config: gh-other.json
-```
+The plugin is installed once. A session picks its policy on the command line:
 
 ```powershell
-saife run --plugin gh-acme  -- <agent>   # gh.sandbox.invalid → acme/app only
-saife run --plugin gh-other -- <agent>   # gh.sandbox.invalid → other/app only
+saife run --plugin gh-gateway --plugin-config gh-gateway.policy_file=%USERPROFILE%\.saife\gh-acme.json  -- <agent>
+saife run --plugin gh-gateway --plugin-config gh-gateway.policy_file=%USERPROFILE%\.saife\gh-other.json -- <agent>
 ```
 
-- **The mount stays `gh`** in both, so the agent skill, the call shape and the
-  audit leaf are unchanged. The agent learns which repositories it has from
-  `/verbs`, so it cannot rely on a hard-coded one.
-- **The name must differ**, because it is the secret namespace and the plugin
-  directory. Two names give two sidecar processes, two policy files and two
-  tokens, with nothing shared — the façade registry is per session, so two
-  sessions may hold the same mount at the same time.
-- The copies differ in exactly two fields: `name`, and `config.policy_file`.
-  Give each its own token:
+- **The mount stays `gh`**, so the agent skill, the call shape and the audit leaf
+  are unchanged; the agent reads its repository from `/verbs`.
+- **`--plugin-config <plugin>.<key>=<value>`** (repeatable) sets one `config` entry
+  of one plugin for one session. The manifest is the allow-list: a key it does not
+  declare is refused (`plugin_config_key_undeclared`), so the flag cannot introduce
+  configuration that never shipped. A malformed pair, a plugin this session does
+  not load, or the same key twice are refused by name as well, before any sidecar
+  spawns. Every applied override is printed and written to the audit log.
+- Nothing is discovered: the session runs with the file the operator named, and
+  the sidecar's startup line prints the path it read.
 
-```powershell
-echo <token-for-acme>  | saife secret set gh-acme  GITHUB_TOKEN
-echo <token-for-other> | saife secret set gh-other GITHUB_TOKEN
-```
+### A policy may name its own credential
+
+The manifest declares `GITHUB_TOKEN` as a **default**; a policy can name another
+stored secret:
 
 ```json
-// %USERPROFILE%\.saife\gh-acme.json
-{"verbs": ["pr list", "pr view", "pr review"], "repos": ["acme/app"], "concurrent": 4}
+{"verbs": ["pr list", "pr view", "pr review"], "repos": ["acme/app"], "credential": "ACME_TOKEN"}
 ```
 
-**The isolation is only as strong as the token.** `repos` stops a verb from naming
-another repository, but `api` takes a path and steps around it — so either leave
-`api` out of a one-repository policy, or (better) give each copy a fine-grained
-token scoped to that single repository. With both, a bug in the policy still
-cannot read the other repository.
-
-### Code once, config per instance
-
-Copying `sidecar.py` per repository is the wrong shape: it drifts on the first
-edit. An instance needs two things of its own — a **name** (which keys the policy
-and the token) and a **policy file** — and nothing else:
+Resolution order, for whichever name applies: the supervisor's
+`SIDECAR_SECRET_<NAME>` (set when the manifest declares that name and it is
+stored), then Credential Manager directly at `saife/<plugin>/<NAME>`. The sidecar
+reads the store itself so one plugin directory can serve policies with different
+tokens:
 
 ```powershell
-# from the installed plugin directory
-pwsh -File new-instance.ps1 -Name gh-acme -Repo acme/app
+echo <token-for-acme>  | saife secret set gh-gateway ACME_TOKEN
+echo <token-for-other> | saife secret set gh-gateway OTHER_TOKEN
 ```
 
-It creates `%USERPROFILE%\.saife\plugins\gh-acme\plugin.json` plus a
-`sidecar.py` that is a **hard link** to this one — the same file under a second
-name, so an edit (or a `git pull` of a fixed copy) reaches every instance — and
-writes `%USERPROFILE%\.saife\gh-acme.json` with the verbs and the one repository.
-Then two commands, once per instance:
+A session with no resolvable credential refuses to start (`credential_missing`,
+naming the secret and the command), rather than serving calls that cannot work.
 
-```powershell
-echo <token scoped to acme/app> | saife secret set gh-acme GITHUB_TOKEN
-saife run --block-net --plugin gh-acme -- <agent>
-```
+### The isolation is only as strong as the token
 
-`-Verbs`, `-MaxOutputMb`, `-TimeoutSeconds`, `-Concurrent`, `-Root`, `-PolicyDir`
-and `-WhatIf` exist for the rest. A hard link needs no admin rights and no
-developer mode, unlike a symbolic link; it does need the same volume, which the
-two `%USERPROFILE%` paths always share.
-
-One maintenance rule: an **upgrade replaces the source file**, and a replaced file
-breaks the link — the instance keeps the old code. Re-link after an upgrade:
-
-```powershell
-Remove-Item "$env:USERPROFILE\.saife\plugins\gh-acme\sidecar.py"
-New-Item -ItemType HardLink -Path "$env:USERPROFILE\.saife\plugins\gh-acme\sidecar.py" `
-         -Target "$env:USERPROFILE\.saife\plugins\gh-gateway\sidecar.py"
-```
-
-One limitation remains, and it is the reason this is a workaround rather than the
-design: the **name** is still the selector, so one session per instance. See
-`docs/plans/2026-12-14-plugin-config-override.md` for the change that removes the
-instances entirely (one plugin directory, the policy chosen per session).
+`repos` stops a verb from naming another repository, but `api` takes a path and
+steps around the list — by design, and it is exempt from `repo_required` for that
+reason. So the real bound is the token: give each policy a fine-grained token
+scoped to that one repository, and the policy file stays a mistake filter.
 
 ## Limits
 

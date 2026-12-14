@@ -92,6 +92,11 @@ pub struct SessionRequest<'a> {
     /// `--plugin-dir` roots, in the order given (repeatable).
     #[cfg_attr(not(feature = "mxc-backend"), allow(dead_code))]
     pub plugin_dirs: &'a [String],
+    /// `--plugin-config <plugin>.<key>=<value>` overrides, in the order given.
+    /// The backend that loads the manifests parses them: only a key a manifest
+    /// already declares may be set.
+    #[cfg_attr(not(feature = "mxc-backend"), allow(dead_code))]
+    pub plugin_config: &'a [String],
     /// `--runner`: wire the build runner's facade mount and listener.
     pub enable_runner: bool,
     /// `--allow-host-loopback`: ADR-0007's session mode.

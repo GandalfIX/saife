@@ -183,8 +183,7 @@ $ghSrc = Join-Path $root 'plugins/gh-gateway'
 $ghDst = Join-Path $dist 'plugins/gh-gateway'
 New-Item -ItemType Directory -Path $ghDst -Force | Out-Null
 Copy-Item (Join-Path $ghSrc 'plugin.json'), (Join-Path $ghSrc 'sidecar.py'),
-          (Join-Path $ghSrc 'README.md'), (Join-Path $ghSrc 'gh-gateway.example.json'),
-          (Join-Path $ghSrc 'new-instance.ps1') `
+          (Join-Path $ghSrc 'README.md'), (Join-Path $ghSrc 'gh-gateway.example.json') `
           -Destination $ghDst
 # The agent skill travels with the plugin: an agent that does not know the mount
 # exists calls the real GitHub host, gets a policy denial, and reports it as a bug.

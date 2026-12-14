@@ -183,7 +183,7 @@ class SinkRefusesRawValues(unittest.TestCase):
         with no_spawn(self), mock.patch.object(sidecar, "POLICY", policy()):
             code, body, meta = sidecar.run_gh("pr list", "acme/app", [], b"", credential="")
         self.assertEqual(code, 503)
-        self.assertIn(b"gh_token_missing", body)
+        self.assertIn(b"credential_missing", body)
         self.assertIn(b"saife secret set gh-gateway GITHUB_TOKEN", body,
                       "the refusal must name the command that fixes it")
         self.assertEqual(meta["outcome"], "no_credential")
@@ -283,9 +283,9 @@ class TheChildEnvironmentIsMinimal(unittest.TestCase):
         # Two sessions against different repositories install two plugin copies
         # that share the mount `gh`; keying the directory by mount would let their
         # gh processes write one config file concurrently.
-        with mock.patch.dict(os.environ, {"SIDECAR_PLUGIN": "gh-acme"}):
+        with mock.patch.object(sidecar, "PLUGIN", "gh-acme"):
             one = sidecar.gh_config_dir()
-        with mock.patch.dict(os.environ, {"SIDECAR_PLUGIN": "gh-other"}):
+        with mock.patch.object(sidecar, "PLUGIN", "gh-other"):
             two = sidecar.gh_config_dir()
         self.assertNotEqual(one, two)
         self.assertIn("gh-acme", one)
@@ -389,8 +389,15 @@ class PolicyIsValidatedAtLoad(unittest.TestCase):
         self.assertIn(r"C:\x\gh-gateway.json", why,
                       "the operator must learn WHICH file was read")
         self.assertIn("verbs", why, "and the first reason")
-        self.assertIsNone(sidecar.startup_refusal({"verbs": ["pr list"]}, [], "p"),
-                          "a usable policy serves")
+        self.assertIsNone(sidecar.startup_refusal({"verbs": ["pr list"]}, [], "p",
+                                                  "token-value", "GITHUB_TOKEN"),
+                          "a usable policy with a credential serves")
+
+        missing = sidecar.startup_refusal({"verbs": ["pr list"]}, [], "p", "", "ACME_TOKEN")
+        self.assertIsNotNone(missing)
+        self.assertIn("credential_missing", missing)
+        self.assertIn("saife secret set gh-gateway ACME_TOKEN", missing,
+                      "the refusal must name the secret AND the command")
 
 
 class GhBinaryIsResolvedAtStartup(unittest.TestCase):
@@ -740,6 +747,8 @@ class ExecPath(unittest.TestCase):
         self.assertEqual(payload["mount"], "gh")
         self.assertEqual(payload["verbs"], len(VERBS))
         self.assertTrue(payload["credential"])
+        self.assertIn("credential_name", payload,
+                      "the name is not a secret and tells an agent what to ask for")
 
     def test_verbs_is_token_gated_and_names_no_host_path(self):
         with HttpFixture() as fx:
@@ -767,7 +776,7 @@ class ExecPath(unittest.TestCase):
         with HttpFixture(credential="") as fx:
             code, body = fx.post({"verb": "pr list", "repo": "acme/app"})
         self.assertEqual(code, 503)
-        self.assertIn(b"gh_token_missing", body)
+        self.assertIn(b"credential_missing", body)
         self.assertEqual(FakeProc.instances, [])
 
 
@@ -817,6 +826,80 @@ class NothingSensitiveIsRendered(unittest.TestCase):
             body = fx.post({"verb": "repo delete", "repo": "acme/app"})[1]
         self.assertIn(b"repo delete", body)
         self.assertNotIn(CRED.encode(), body)
+
+
+
+
+class TheCredentialComesFromThePolicy(unittest.TestCase):
+    """One plugin directory, several policies, several tokens.
+
+    The supervisor resolves the names a MANIFEST declares, so a policy that names
+    `ACME_TOKEN` can only be served by the sidecar reading the store itself. These
+    pin the order: the supervisor's value first, then the store, then nothing.
+    """
+
+    def _validate(self, data):
+        import contextlib
+        import io as _io
+        err = _io.StringIO()
+        with contextlib.redirect_stderr(err):
+            return sidecar.validate_policy(data)
+
+    def test_a_policy_may_name_its_credential(self):
+        policy, problems = self._validate({"verbs": ["pr list"],
+                                           "credential": "ACME_TOKEN"})
+        self.assertEqual(problems, [])
+        # The validated policy must CARRY the name: a key that is checked and then
+        # dropped on the way out is a setting that silently does nothing.
+        self.assertEqual(policy["credential"], "ACME_TOKEN")
+
+    def test_a_credential_name_must_be_an_env_var_suffix(self):
+        for bad in ("acme_token", "ACME-TOKEN", "1TOKEN", "", "ACME TOKEN", "A" * 65):
+            with self.subTest(bad=bad):
+                _policy, problems = self._validate({"verbs": ["pr list"], "credential": bad})
+                self.assertTrue(problems, f"must refuse {bad!r}")
+
+    def test_the_default_is_the_name_the_manifest_declares(self):
+        name, value, source = sidecar.resolve_credential(
+            {}, environ={}, reader=lambda _t: None)
+        self.assertEqual((name, value, source), ("GITHUB_TOKEN", "", None))
+
+    def test_the_supervisor_value_wins_and_the_store_is_not_consulted(self):
+        calls = []
+
+        def reader(target):
+            calls.append(target)
+            return "from-store"
+
+        name, value, source = sidecar.resolve_credential(
+            {"credential": "ACME_TOKEN"},
+            environ={"SIDECAR_SECRET_ACME_TOKEN": "from-env"},
+            reader=reader)
+        self.assertEqual((name, value, source), ("ACME_TOKEN", "from-env", "env"))
+        self.assertEqual(calls, [], "one resolution path, not two")
+
+    def test_the_store_is_read_at_the_plugin_namespace(self):
+        seen = []
+
+        def reader(target):
+            seen.append(target)
+            return "from-store"
+
+        name, value, source = sidecar.resolve_credential(
+            {"credential": "ACME_TOKEN"}, environ={}, reader=reader)
+        self.assertEqual((name, value, source), ("ACME_TOKEN", "from-store", "credman"))
+        self.assertEqual(seen, [f"saife/{sidecar.PLUGIN}/ACME_TOKEN"])
+
+    def test_a_vault_that_fails_is_no_value_rather_than_a_crash(self):
+        def reader(_target):
+            raise OSError("access denied")
+
+        name, value, source = sidecar.resolve_credential(
+            {"credential": "ACME_TOKEN"}, environ={}, reader=reader)
+        self.assertEqual((name, value, source), ("ACME_TOKEN", "", None))
+
+
+
 
 
 if __name__ == "__main__":

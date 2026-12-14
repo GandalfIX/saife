@@ -229,7 +229,7 @@ impl Sidecar {
             let _ = job.assign(HANDLE(child.as_raw_handle()));
             join_tree(ops.as_ref(), job, child.id());
         }
-        let sidecar = Self {
+        let mut sidecar = Self {
             mount: manifest.mount.clone(),
             port,
             token,
@@ -242,7 +242,19 @@ impl Sidecar {
         // A gate that fails drops `sidecar`, whose `Drop` ends the whole tree: a
         // sidecar never survives a refused session.
         if let Err(e) = wait_healthy(port, &manifest.health) {
-            bail!("sidecar_unhealthy{{{}}}: {e}", manifest.mount);
+            // A sidecar that EXITED during the gate has already said why, and the
+            // log is the only place it can have said it: without this tail the
+            // operator reads "no 2xx from GET /status", checks a log, and finds
+            // `credential_missing` - a refusal the session could have printed.
+            let why = match sidecar.child.as_mut().and_then(|child| child.try_wait().ok().flatten())
+            {
+                Some(status) => format!(
+                    " (sidecar exited {status}; log tail: {})",
+                    log_tail(&sidecar.log_path, 1200)
+                ),
+                None => String::new(),
+            };
+            bail!("sidecar_unhealthy{{{}}}: {e}{why}", manifest.mount);
         }
         Ok(sidecar)
     }
@@ -503,6 +515,22 @@ fn redact_secret_bytes(buf: &[u8], secrets: &[(String, crate::secret::SecretValu
     line
 }
 
+/// The last `max` bytes of a sidecar log, flattened onto one line.
+///
+/// The session prints a refusal as one line, so newlines become ` | ` rather than
+/// cutting the tail at the first one. Unreadable log means an empty tail: the
+/// refusal already names the gate failure, and a second failure must not hide it.
+fn log_tail(path: &Path, max: usize) -> String {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let start = bytes.len().saturating_sub(max);
+    // CRLF first, or a Windows log turns every line break into two separators.
+    let text = String::from_utf8_lossy(&bytes[start..]).replace("\r\n", "\n");
+    text.trim()
+        .replace(['\r', '\n'], " | ")
+        .trim_matches(|c: char| c == '|' || c.is_whitespace())
+        .to_string()
+}
+
 /// Poll the health probe until it answers 2xx or the budget runs out.
 fn wait_healthy(port: u16, health: &HealthSpec) -> Result<()> {
     let deadline = Instant::now() + Duration::from_millis(health.timeout_ms);
@@ -577,6 +605,28 @@ mod tests {
         assert_eq!(env_key("upstream"), "UPSTREAM");
         assert_eq!(env_key("api-base"), "API_BASE");
         assert_eq!(env_key("a.b"), "A_B");
+    }
+
+    /// A gate failure with a DEAD child carries the log tail: the sidecar's own
+    /// named refusal (`policy_unusable`, `credential_missing`) is the useful half,
+    /// and "no 2xx from GET /status" is not.
+    #[test]
+    fn the_log_tail_is_one_capped_line_and_empty_when_unreadable() {
+        let path = std::env::temp_dir().join(format!(
+            "saife-log-tail-{}-{}.log", std::process::id(), line!()));
+        std::fs::write(&path, "first\r\nsidecar: credential_missing: no value\n").unwrap();
+        let tail = log_tail(&path, 1200);
+        assert_eq!(tail, "first | sidecar: credential_missing: no value", "{tail}");
+        let _ = std::fs::remove_file(&path);
+
+        // Only the LAST `max` bytes: a long startup log must not drown the reason.
+        std::fs::write(&path, format!("{}{}", "x".repeat(5000), "REASON")).unwrap();
+        let tail = log_tail(&path, 8);
+        assert!(tail.ends_with("REASON"), "the tail is the END, got {tail:?}");
+        let _ = std::fs::remove_file(&path);
+
+        // A log that vanished is an empty tail, never a second error.
+        assert_eq!(log_tail(&path, 100), "");
     }
 
     #[test]

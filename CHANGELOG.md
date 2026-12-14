@@ -50,6 +50,17 @@ field.
   reporting the policy denial as a bug. `api` is exempt from the `repos` allow-list it cannot
   bound, and a `repo` field on `api` is refused (`api_takes_no_repo`) because `gh api` has no
   `--repo` flag.
+- **`--plugin-config <plugin>.<key>=<value>`.** One plugin directory now serves several policies: the
+  flag sets a single `config` entry for one session, and the manifest is the allow-list - only a key
+  it already declares may be set, so the flag cannot introduce configuration that never shipped.
+  Malformed pairs, an unknown plugin, an undeclared key and a key set twice are refused by name
+  before any sidecar spawns, and every applied override is printed and appended to the audit chain.
+- **A policy may name its credential.** `"credential": "ACME_TOKEN"` in a `gh-gateway` policy makes
+  the sidecar resolve `SIDECAR_SECRET_<NAME>` and, failing that, read `saife/<plugin>/<NAME>` from
+  Credential Manager itself. The manifest's `GITHUB_TOKEN` becomes an optional default, and a
+  session whose credential has no value refuses to start (`credential_missing`) instead of serving
+  calls that cannot work. With the policy carrying verbs, repositories and the credential, one
+  plugin directory covers every repository set an operator runs.
 
 - **The clipboard is a per-session grant: `--clipboard none|read|write|all`, profile
   `ui.clipboard`.** `none` stays the default and is the `mxc` backend's job-object

@@ -139,7 +139,7 @@ no `--repo` flag and the sidecar answers `400 api_takes_no_repo`.
 | 403 | `facade_requires_http` | you used `https` to the mount |
 | 404 | `facade_unknown_mount` | the session was not started with the plugin |
 | 502 | `gh_failed`, `credential_rejected`, `token_scope_insufficient`, `output_cap` | `gh` ran and failed; the text after the colon is gh's own |
-| 503 | `gh_token_missing`, `sidecar_busy` | no stored token, or the concurrency cap is full |
+| 503 | `credential_missing`, `sidecar_busy` | the policy's credential is not stored, or the concurrency cap is full |
 | 504 | `gh timed out` | the verb exceeded `timeout_s` |
 
 ## 7. If it fails
@@ -150,7 +150,7 @@ no `--repo` flag and the sidecar answers `400 api_takes_no_repo`.
 | `403 verb_not_declared` | the verb is not in the policy, or you misspelled it | ask for the verb or change your call; do not retry |
 | `400 body must be JSON` | frame truncated or malformed | check the JSON, shrink or split the body |
 | `502 … Resource not accessible by personal access token` | the token authenticated but may not write | operator re-scopes the token (e.g. *Pull requests: Read and write*), and selects the repository |
-| `502 credential_rejected` | GitHub refused the token | operator re-stores it: `saife secret set gh-gateway GITHUB_TOKEN` |
+| `502 credential_rejected` | GitHub refused the token | operator re-stores it: `saife secret set gh-gateway <NAME>`; `/status` names the credential in use |
 | `503 sidecar_busy` | too many calls in flight | wait, then retry once |
 | `502 unknown flag: --repo` | `api` called with a `repo` field | drop the field; put the repo in the path |
 

@@ -93,5 +93,19 @@ agent still learns its repositories from `/verbs`.
 
 ## 5. What the first implementation changed
 
-*(fill in when the slices land: each line of this plan that the tree contradicts, with
-what replaced it)*
+- **The audit record is an appended `PLUGIN_CONFIG` event, not a field in the root
+  leaf.** The root is armed before any plugin loads (it must exist even for a session
+  that dies in setup), and the override is only validated once a manifest is in hand.
+  Appending keeps the chain in the order things actually happened: root, then the
+  override, then the spawn.
+- **A duplicate `(plugin, key)` pair is refused too** (`plugin_config_duplicate`) — the
+  plan only listed the three checks above. Two overrides of one key would make the
+  winner a matter of argv order.
+- **The credential is resolved environment-first, store-second.** The supervisor still
+  resolves the names a manifest declares, so a policy naming the default (`GITHUB_TOKEN`)
+  keeps one resolution path; the store is read only when the environment has no value
+  for the policy's name. The manifest's `GITHUB_TOKEN` declaration became `required:
+  false`, because a required declaration would refuse a session whose policy names a
+  different credential.
+- **The instance-stamping workaround was deleted** in the same change, not kept beside
+  the flag: two ways to do one thing is how a documented path rots.

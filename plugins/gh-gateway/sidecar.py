@@ -82,8 +82,10 @@ from pathlib import Path
 PORT = int(os.environ.get("SIDECAR_PORT", "0"))
 TOKEN = os.environ.get("SIDECAR_FACADE_TOKEN", "")
 MOUNT = os.environ.get("SIDECAR_MOUNT", "gh")
+# The plugin name keys the credential namespace (`saife/<plugin>/<NAME>`), so the
+# sidecar must know it to read a credential its manifest never declared.
+PLUGIN = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("SIDECAR_PLUGIN", "")) or "gh-gateway"
 POLICY_FILE = os.environ.get("SIDECAR_CFG_POLICY_FILE", "")
-CREDENTIAL = os.environ.get("SIDECAR_SECRET_GITHUB_TOKEN", "")
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 
@@ -104,7 +106,16 @@ HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,253}\Z")
 # reading like it carries default arguments and the call behaving as if it does
 # not.
 POLICY_KEYS = ("verbs", "repos", "workspace", "max_output_mb", "timeout_s",
-               "concurrent", "host")
+               "concurrent", "host", "credential")
+
+# The supervisor's rule for a secret NAME (`src/secret/store.rs`): it becomes the
+# suffix of `SIDECAR_SECRET_<NAME>`, so anything else would address a different
+# variable or nothing at all.
+CREDENTIAL_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}\Z")
+
+# Which secret this sidecar uses when the policy names none. Keeping the old
+# default means an existing policy and a stored `GITHUB_TOKEN` behave as before.
+DEFAULT_CREDENTIAL = "GITHUB_TOKEN"
 
 # Flags that decide WHERE a call goes. Allowed through, they turn the `repos`
 # allow-list into a suggestion: `gh pr list --repo other/private` reads another
@@ -204,6 +215,12 @@ def validate_policy(data: object) -> tuple[dict, list[str]]:
         problems.append("every repo must look like 'owner/name'")
         repos = []
 
+    credential = data.get("credential")
+    if credential is not None and (not isinstance(credential, str)
+                                   or not CREDENTIAL_NAME_RE.match(credential)):
+        problems.append("credential must be a secret NAME: uppercase letters, digits "
+                        "and '_', starting with a letter")
+
     host = data.get("host")
     if host is not None and (not isinstance(host, str) or not HOST_RE.match(host)):
         problems.append("host must be a lowercase hostname (github.com is the default)")
@@ -239,6 +256,7 @@ def validate_policy(data: object) -> tuple[dict, list[str]]:
     if problems:
         return empty, problems
     return ({"verbs": verbs, "repos": repos, "workspace": workspace, "host": host,
+             "credential": credential,
              "max_output_mb": max_output_mb, "timeout_s": timeout_s,
              "concurrent": concurrent}, [])
 
@@ -270,11 +288,92 @@ def load_policy(path: str | None = None) -> tuple[dict, list[str], str]:
     return policy, problems, path
 
 
+def read_credential(target: str) -> str | None:
+    """Read one secret from Windows Credential Manager, or None.
+
+    The value normally arrives from the supervisor, which resolves the names a
+    MANIFEST declares - one namespace per plugin. A policy that names a different
+    credential (`ACME_TOKEN`) could never be served that way, and that is exactly
+    the case one plugin directory serving several policies needs. Reading the
+    value here is the same target and the same process rights; it just moves the
+    lookup after the policy, where the name is known.
+
+    The blob is UTF-8, because that is what `saife secret set` writes
+    (`src/secret/store.rs`).
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class CREDENTIALW(ctypes.Structure):
+            _fields_ = [
+                ("Flags", wintypes.DWORD),
+                ("Type", wintypes.DWORD),
+                ("TargetName", wintypes.LPWSTR),
+                ("Comment", wintypes.LPWSTR),
+                ("LastWritten", wintypes.FILETIME),
+                ("CredentialBlobSize", wintypes.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
+                ("Persist", wintypes.DWORD),
+                ("AttributeCount", wintypes.DWORD),
+                ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", wintypes.LPWSTR),
+                ("UserName", wintypes.LPWSTR),
+            ]
+
+        advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                     ctypes.POINTER(ctypes.POINTER(CREDENTIALW))]
+        advapi.CredReadW.restype = wintypes.BOOL
+        advapi.CredFree.argtypes = [ctypes.c_void_p]
+        advapi.CredFree.restype = None
+        handle = ctypes.POINTER(CREDENTIALW)()
+        # 1 = CRED_TYPE_GENERIC, the type `saife secret set` writes.
+        if not advapi.CredReadW(target, 1, 0, ctypes.byref(handle)):
+            return None
+        try:
+            size = int(handle.contents.CredentialBlobSize)
+            if size <= 0:
+                return ""
+            return ctypes.string_at(handle.contents.CredentialBlob, size).decode(
+                "utf-8", "replace")
+        finally:
+            advapi.CredFree(handle)
+    except Exception as exc:  # a vault that refuses is "no value", never a crash
+        print(f"sidecar[{MOUNT}]: credential read failed for {target}: {exc}", file=sys.stderr)
+        return None
+
+
+def resolve_credential(policy: dict, environ=None,
+                       reader=read_credential) -> tuple[str, str, str | None]:
+    """(name, value, source) for this session's credential.
+
+    The supervisor's `SIDECAR_SECRET_<NAME>` wins when it is set (the manifest
+    declared that name), so a manifest-declared secret and a policy naming it are
+    one resolution path. Otherwise the store is read directly, which is what makes
+    a policy-named credential work.
+    """
+    env = os.environ if environ is None else environ
+    name = policy.get("credential") or DEFAULT_CREDENTIAL
+    from_env = env.get("SIDECAR_SECRET_" + name, "")
+    if from_env:
+        return name, from_env, "env"
+    try:
+        stored = reader(f"saife/{PLUGIN}/{name}") or ""
+    except Exception:
+        stored = ""
+    return name, stored, ("credman" if stored else None)
+
+
 POLICY, POLICY_PROBLEMS, POLICY_PATH = load_policy()
+CREDENTIAL_NAME, CREDENTIAL, CREDENTIAL_SOURCE = resolve_credential(POLICY)
 EXEC_PERMITS = threading.BoundedSemaphore(POLICY["concurrent"])
 
 
-def startup_refusal(policy: dict, problems: list[str], path: str) -> str | None:
+def startup_refusal(policy: dict, problems: list[str], path: str,
+                    credential: str = "", credential_name: str = "") -> str | None:
     """Why this sidecar must not serve, or None.
 
     A plugin that can serve no declared verb is a misconfiguration, and starting
@@ -283,10 +382,14 @@ def startup_refusal(policy: dict, problems: list[str], path: str) -> str | None:
     gate is the one moment the supervisor can refuse the session and print a
     reason, so refuse here.
     """
-    if policy.get("verbs"):
-        return None
-    why = problems[0] if problems else "no verb is declared"
-    return f"policy_unusable: {why} (policy file: {path or '<unset>'})"
+    if not policy.get("verbs"):
+        why = problems[0] if problems else "no verb is declared"
+        return f"policy_unusable: {why} (policy file: {path or '<unset>'})"
+    if not credential:
+        name = credential_name or DEFAULT_CREDENTIAL
+        return (f"credential_missing: no value for `{name}`; run "
+                f"`saife secret set {PLUGIN} {name}`")
+    return None
 
 
 def gh_config_dir() -> str:
@@ -304,8 +407,7 @@ def gh_config_dir() -> str:
     directory and let gh's own config writes race.
     """
     base = os.environ.get("LOCALAPPDATA") or str(PLUGIN_DIR)
-    key = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("SIDECAR_PLUGIN", "")) or "gh-gateway"
-    path = Path(base) / "saife" / key / "ghconfig"
+    path = Path(base) / "saife" / PLUGIN / "ghconfig"
     try:
         path.mkdir(parents=True, exist_ok=True)
         return str(path)
@@ -475,7 +577,8 @@ def run_gh(verb: str, repo: str | None, args: list, stdin: bytes,
     if not token:
         meta["outcome"] = "no_credential"
         return (503,
-                b"gh_token_missing: run `saife secret set gh-gateway GITHUB_TOKEN`",
+                f"credential_missing: no value for `{CREDENTIAL_NAME}`; run "
+                f"`saife secret set {PLUGIN} {CREDENTIAL_NAME}`".encode(),
                 meta)
     if not GH_BIN:
         meta["outcome"] = "gh_not_found"
@@ -628,7 +731,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/status":
             self._json(200, {"ok": True, "mount": MOUNT,
                              "verbs": len(POLICY["verbs"]),
-                             "credential": bool(CREDENTIAL)})
+                             "credential": bool(CREDENTIAL),
+                             "credential_name": CREDENTIAL_NAME,
+                             "credential_source": CREDENTIAL_SOURCE})
             return
 
         supplied = self.headers.get("X-Facade-Token", "")
@@ -643,6 +748,7 @@ class Handler(BaseHTTPRequestHandler):
                 "verbs": list(POLICY["verbs"]),
                 "repos": list(POLICY["repos"]),
                 "credential": bool(CREDENTIAL),
+                "credential_name": CREDENTIAL_NAME,
                 "max_output_mb": POLICY["max_output_mb"],
                 "timeout_s": POLICY["timeout_s"],
             })
@@ -742,8 +848,8 @@ class Handler(BaseHTTPRequestHandler):
                    "refused:stdin")
             return
         if not CREDENTIAL:
-            refuse(503, "gh_token_missing: run `saife secret set gh-gateway GITHUB_TOKEN`",
-                   "no_credential")
+            refuse(503, f"credential_missing: no value for `{CREDENTIAL_NAME}`; run "
+                        f"`saife secret set {PLUGIN} {CREDENTIAL_NAME}`", "no_credential")
             return
 
         # The slot is held across the WHOLE gh invocation, kill paths included -
@@ -773,7 +879,7 @@ def main() -> int:
     if not PORT:
         print("sidecar: SIDECAR_PORT not set", file=sys.stderr)
         return 2
-    refusal = startup_refusal(POLICY, POLICY_PROBLEMS, POLICY_PATH)
+    refusal = startup_refusal(POLICY, POLICY_PROBLEMS, POLICY_PATH, CREDENTIAL, CREDENTIAL_NAME)
     if refusal:
         print(f"sidecar: {refusal}; refusing to start", file=sys.stderr)
         return 2

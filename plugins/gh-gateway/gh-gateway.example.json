@@ -10,7 +10,10 @@
     "repo view",
     "api"
   ],
-  "repos": ["acme/app"],
+  "repos": [
+    "acme/app"
+  ],
+  "credential": "GITHUB_TOKEN",
   "workspace": "%USERPROFILE%\\projekte\\acme-app",
   "max_output_mb": 8,
   "timeout_s": 120,

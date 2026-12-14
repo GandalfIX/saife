@@ -555,6 +555,22 @@ pub enum Cmd {
         #[arg(long, value_name = "PATH")]
         plugin_dir: Vec<String>,
 
+        /// Override one `config` entry of one plugin for THIS session
+        /// (repeatable). Format: `<plugin>.<key>=<value>`, and only a key the
+        /// manifest already declares may be set - the manifest is the
+        /// allow-list, so the flag can never introduce configuration that
+        /// shipped. The usual use is one plugin directory serving several
+        /// policies:
+        ///
+        ///   --plugin gh-gateway --plugin-config gh-gateway.policy_file=C:\\me\\gh-acme.json
+        ///
+        /// Refusals are named and happen before any sidecar spawns:
+        /// `plugin_config_invalid`, `plugin_config_unknown_plugin`,
+        /// `plugin_config_key_undeclared`, `plugin_config_duplicate`. The
+        /// override is written to the session's audit log.
+        #[arg(long, value_name = "PLUGIN.KEY=VALUE")]
+        plugin_config: Vec<String>,
+
         /// The command + args, after `--`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
@@ -819,6 +835,35 @@ mod tests {
             "the order the operator gave is the discovery order"
         );
         assert_eq!(cmd, vec!["cmd".to_string()]);
+    }
+
+    /// `--plugin-config` is repeatable and the value is kept VERBATIM: a Windows
+    /// path carries `.` and `=`, and clap must not split on them either.
+    #[test]
+    fn run_accepts_repeatable_plugin_config_and_keeps_the_value_verbatim() {
+        let cli = Cli::parse_from([
+            "saife",
+            "run",
+            "--plugin",
+            "gh-gateway",
+            "--plugin-config",
+            "gh-gateway.policy_file=C:\\me\\.saife\\acme=1.json",
+            "--plugin-config",
+            "gh-gateway.concurrent=2",
+            "--",
+            "cmd",
+        ]);
+        let Cmd::Run { plugin_config, .. } = cli.cmd else {
+            panic!("expected Cmd::Run");
+        };
+        assert_eq!(
+            plugin_config,
+            vec![
+                "gh-gateway.policy_file=C:\\me\\.saife\\acme=1.json",
+                "gh-gateway.concurrent=2",
+            ],
+            "the flag repeats, and the value keeps every '.' and '=' after the first"
+        );
     }
 
     /// The runner is a capability, so it is opt-in: a session that does not ask for it

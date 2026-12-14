@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 mod proc;
@@ -456,6 +456,141 @@ pub fn plugin_roots_in(global: &Path, plugin_dirs: &[PathBuf]) -> Vec<PluginRoot
 /// [`plugin_roots_in`] with the global root taken from the environment.
 pub fn plugin_roots(plugin_dirs: &[PathBuf]) -> Result<Vec<PluginRoot>> {
     Ok(plugin_roots_in(&global_plugins_root()?, plugin_dirs))
+}
+
+/// One `--plugin-config <plugin>.<key>=<value>` override: a single `config`
+/// entry of a single plugin, for one session.
+///
+/// Why the flag exists: a plugin's NAME keys its directory, its policy path and
+/// its credential, so giving two sessions different policies used to mean two
+/// installed plugins and two copies of the code. An override lets one directory
+/// serve several policies - the operator's command line decides which, exactly
+/// as it decides `--plugin-dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOverride {
+    pub plugin: String,
+    pub key: String,
+    pub value: String,
+}
+
+impl std::fmt::Display for ConfigOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}={}", self.plugin, self.key, self.value)
+    }
+}
+
+/// Parse one `--plugin-config` value: `<plugin>.<key>=<value>`.
+///
+/// The plugin name and the key are labels, so the FIRST `.` separates them and
+/// the FIRST `=` ends the pair; the value keeps every later `.` and `=`, because
+/// a Windows path has both. A control character in the value is refused: the
+/// value becomes an environment variable for the sidecar, and a newline there
+/// would be a second entry in an `env` block.
+pub fn parse_config_override(raw: &str) -> Result<ConfigOverride> {
+    let invalid = || {
+        anyhow!(
+            "plugin_config_invalid: `{raw}` is not <plugin>.<key>=<value> \
+             (e.g. gh-gateway.policy_file=C:\\me\\gh-acme.json)"
+        )
+    };
+    let (pair, value) = raw.split_once('=').ok_or_else(invalid)?;
+    let (plugin, key) = pair.split_once('.').ok_or_else(invalid)?;
+    if plugin.is_empty() || key.is_empty() {
+        return Err(invalid());
+    }
+    validate_plugin_name(plugin)
+        .with_context(|| format!("plugin_config_invalid: `{raw}` names an invalid plugin"))?;
+    let key_ok = key
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if !key_ok {
+        bail!("plugin_config_invalid: key `{key}` must be a lowercase label");
+    }
+    if value.is_empty() {
+        bail!(
+            "plugin_config_invalid: `{raw}` sets `{plugin}.{key}` to nothing; \
+             a config value is never empty, and an unset value is what the \
+             manifest already has"
+        );
+    }
+    if value.chars().any(char::is_control) {
+        bail!("plugin_config_invalid: the value of `{plugin}.{key}` contains a control character");
+    }
+    Ok(ConfigOverride {
+        plugin: plugin.to_string(),
+        key: key.to_string(),
+        value: value.to_string(),
+    })
+}
+
+/// Parse every `--plugin-config` value, refusing a key set twice for one plugin.
+///
+/// Two overrides of one key would make the winner a matter of argv order, which
+/// is the kind of silent "last one wins" this project refuses elsewhere.
+pub fn parse_config_overrides(raw: &[String]) -> Result<Vec<ConfigOverride>> {
+    let mut out: Vec<ConfigOverride> = Vec::with_capacity(raw.len());
+    for item in raw {
+        let parsed = parse_config_override(item)?;
+        if out
+            .iter()
+            .any(|seen| seen.plugin == parsed.plugin && seen.key == parsed.key)
+        {
+            bail!(
+                "plugin_config_duplicate: `{}.{}` is set twice; give it one value",
+                parsed.plugin,
+                parsed.key
+            );
+        }
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+/// Every override must name a plugin this session loads.
+///
+/// Refused before anything spawns: an override for a plugin nobody asked for is
+/// a typo, and silently ignoring it would leave the session running with the
+/// manifest's value while the operator believes otherwise.
+pub fn check_overrides_name_loaded_plugins(
+    plugins: &[String],
+    overrides: &[ConfigOverride],
+) -> Result<()> {
+    for ov in overrides {
+        if !plugins.iter().any(|name| name == &ov.plugin) {
+            bail!(
+                "plugin_config_unknown_plugin: `{}` is not one of --plugin {:?}; \
+                 an override cannot introduce a plugin",
+                ov.plugin,
+                plugins
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Apply this plugin's overrides to its manifest, refusing a key it does not declare.
+///
+/// The manifest is the allow-list: `--plugin-config` may change a value the
+/// shipped manifest already has (`policy_file`, a limit), never add one. Without
+/// that rule the flag would be "inject arbitrary configuration into a sidecar's
+/// environment", which is a different and larger power than the operator typed.
+pub fn apply_config_overrides(
+    manifest: &mut PluginManifest,
+    plugin: &str,
+    overrides: &[ConfigOverride],
+) -> Result<()> {
+    for ov in overrides.iter().filter(|ov| ov.plugin == plugin) {
+        if !manifest.config.contains_key(&ov.key) {
+            bail!(
+                "plugin_config_key_undeclared: `{plugin}` declares no `config.{}` \
+                 (declared: {:?}); a manifest is the allow-list of what may be set",
+                ov.key,
+                manifest.config.keys().collect::<Vec<_>>()
+            );
+        }
+        manifest.config.insert(ov.key.clone(), ov.value.clone());
+    }
+    Ok(())
 }
 
 /// Load a plugin by name from the session's roots.
@@ -1161,4 +1296,94 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // ---- --plugin-config ----------------------------------------------------
+
+    fn one_manifest() -> PluginManifest {
+        serde_json::from_str(
+            r#"{"schema_version":1,"name":"gh-gateway","mount":"gh",
+                "command":["python","sidecar.py"],
+                "health":{"path":"/status","timeout_ms":1000,"interval_ms":100},
+                "config":{"policy_file":"%USERPROFILE%/default.json"}}"#,
+        )
+        .expect("the minimal manifest")
+    }
+
+    #[test]
+    fn a_config_override_parses_the_documented_shape() {
+        let ov = parse_config_override(r"gh-gateway.policy_file=C:\me\gh-acme.json").unwrap();
+        assert_eq!(ov.plugin, "gh-gateway");
+        assert_eq!(ov.key, "policy_file");
+        assert_eq!(ov.value, r"C:\me\gh-acme.json");
+        assert_eq!(ov.to_string(), r"gh-gateway.policy_file=C:\me\gh-acme.json");
+    }
+
+    #[test]
+    fn a_config_override_refuses_every_malformed_shape() {
+        // One case per clause: no `=`, no `.`, empty plugin, empty key, empty
+        // value, an uppercase plugin (labels are lowercase), a key that is not a
+        // label, and a control character (which would be a second env entry).
+        for raw in [
+            "no-equals",
+            "no-dot=value",
+            ".key=value",
+            "plugin.=value",
+            "plugin.key=",
+            "Plugin.key=value",
+            "plugin.Key=value",
+            "plugin.key=a
+b",
+        ] {
+            let err = parse_config_override(raw)
+                .err()
+                .unwrap_or_else(|| panic!("must refuse {raw:?}"));
+            assert!(
+                format!("{err:#}").contains("plugin_config_invalid"),
+                "the refusal must be named: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_key_set_twice_is_refused_rather_than_last_one_wins() {
+        let raw = [
+            "gh-gateway.policy_file=a.json".to_string(),
+            "gh-gateway.policy_file=b.json".to_string(),
+        ];
+        let err = parse_config_overrides(&raw).unwrap_err();
+        assert!(format!("{err:#}").contains("plugin_config_duplicate"));
+    }
+
+    #[test]
+    fn an_override_for_a_plugin_this_session_does_not_load_is_refused() {
+        let ovs = parse_config_overrides(&["tngtech.upstream=x".to_string()]).unwrap();
+        let err = check_overrides_name_loaded_plugins(&["gh-gateway".to_string()], &ovs)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("plugin_config_unknown_plugin"));
+    }
+
+    #[test]
+    fn an_override_changes_a_declared_key_and_may_not_add_one() {
+        let mut manifest = one_manifest();
+        let ovs = parse_config_overrides(&[
+            "gh-gateway.policy_file=%USERPROFILE%/acme.json".to_string()
+        ])
+        .unwrap();
+        apply_config_overrides(&mut manifest, "gh-gateway", &ovs).unwrap();
+        assert_eq!(
+            manifest.config.get("policy_file").map(String::as_str),
+            Some("%USERPROFILE%/acme.json"),
+            "the override reaches the value the sidecar's environment is built from"
+        );
+
+        // A key the manifest does not declare is not a config value: it is an
+        // environment variable nobody shipped.
+        let undeclared =
+            parse_config_overrides(&["gh-gateway.token=secret".to_string()]).unwrap();
+        let err = apply_config_overrides(&mut manifest, "gh-gateway", &undeclared).unwrap_err();
+        assert!(format!("{err:#}").contains("plugin_config_key_undeclared"));
+        assert!(
+            !manifest.config.contains_key("token"),
+            "a refused override must not land in the manifest"
+        );
+    }
 }
