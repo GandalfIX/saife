@@ -31,6 +31,9 @@ curl.exe -s http://gh.sandbox.invalid/verbs     # the policy, as loaded
 
 - `/verbs` is the only truthful list. `pr review` is not implied by `pr view`, and `api` is often
   deliberately absent.
+- `/verbs` is also the only place the repositories appear. The same mount serves different
+  repository sets in different sessions, so never assume an `owner/name`: read it, and use the
+  `repos` entry the session actually reports.
 - An empty list means the host policy is missing or invalid. The file is accepted **whole or not
   at all**, so one bad entry zeroes every verb. The policy lives in
   `%USERPROFILE%\.saife\gh-gateway.json`, which is denied to you: ask the operator to fix it.

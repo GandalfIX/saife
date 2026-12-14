@@ -197,6 +197,52 @@ Arguments travel as a digest: a reviewer correlates calls, and the log never
 becomes a copy of what the agent read or wrote. The token never appears in the
 log, in an error body, or in `/status`.
 
+## Two sessions, two repositories
+
+One policy file cannot serve two sessions that must see different repositories: the
+policy path and the secret namespace are both keyed by the **plugin name**
+(`saife/<plugin>/<NAME>`), and a session has no way to override either. The mount,
+however, is a separate field — so the shape is *one plugin copy per repository set,
+all answering on the same mount*:
+
+```
+%USERPROFILE%\.saife\plugins\gh-acme\plugin.json     "name": "gh-acme",  "mount": "gh"
+%USERPROFILE%\.saife\plugins\gh-acme\...             config: gh-acme.json
+%USERPROFILE%\.saife\plugins\gh-other\plugin.json    "name": "gh-other", "mount": "gh"
+%USERPROFILE%\.saife\plugins\gh-other\...            config: gh-other.json
+```
+
+```powershell
+saife run --plugin gh-acme  -- <agent>   # gh.sandbox.invalid → acme/app only
+saife run --plugin gh-other -- <agent>   # gh.sandbox.invalid → other/app only
+```
+
+- **The mount stays `gh`** in both, so the agent skill, the call shape and the
+  audit leaf are unchanged. The agent learns which repositories it has from
+  `/verbs`, so it cannot rely on a hard-coded one.
+- **The name must differ**, because it is the secret namespace and the plugin
+  directory. Two names give two sidecar processes, two policy files and two
+  tokens, with nothing shared — the façade registry is per session, so two
+  sessions may hold the same mount at the same time.
+- The copies differ in exactly two fields: `name`, and `config.policy_file`.
+  Give each its own token:
+
+```powershell
+echo <token-for-acme>  | saife secret set gh-acme  GITHUB_TOKEN
+echo <token-for-other> | saife secret set gh-other GITHUB_TOKEN
+```
+
+```json
+// %USERPROFILE%\.saife\gh-acme.json
+{"verbs": ["pr list", "pr view", "pr review"], "repos": ["acme/app"], "concurrent": 4}
+```
+
+**The isolation is only as strong as the token.** `repos` stops a verb from naming
+another repository, but `api` takes a path and steps around it — so either leave
+`api` out of a one-repository policy, or (better) give each copy a fine-grained
+token scoped to that single repository. With both, a bug in the policy still
+cannot read the other repository.
+
 ## Limits
 
 * **Request body: 1 MiB** (`MAX_FACADE_BODY`, enforced before the sidecar is

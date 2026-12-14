@@ -297,9 +297,15 @@ def gh_config_dir() -> str:
     user's interactive login, which is the broad credential this plugin exists
     to avoid. The private directory holds no credential: the only authentication
     the child sees is `GH_TOKEN` in its environment.
+
+    Keyed by the PLUGIN name, not by the mount: an operator who runs two sessions
+    against different repositories installs two plugin copies that share the mount
+    `gh`, so keying by the mount would put two concurrent sidecars on one
+    directory and let gh's own config writes race.
     """
     base = os.environ.get("LOCALAPPDATA") or str(PLUGIN_DIR)
-    path = Path(base) / "saife" / "gh-gateway" / "ghconfig"
+    key = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("SIDECAR_PLUGIN", "")) or "gh-gateway"
+    path = Path(base) / "saife" / key / "ghconfig"
     try:
         path.mkdir(parents=True, exist_ok=True)
         return str(path)

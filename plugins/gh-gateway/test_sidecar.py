@@ -279,6 +279,18 @@ class TheChildEnvironmentIsMinimal(unittest.TestCase):
         self.assertNotIn("GitHub CLI", str(config))
         self.assertTrue(config.is_dir(), "the directory is created before the first call")
 
+    def test_two_plugin_copies_do_not_share_a_config_directory(self):
+        # Two sessions against different repositories install two plugin copies
+        # that share the mount `gh`; keying the directory by mount would let their
+        # gh processes write one config file concurrently.
+        with mock.patch.dict(os.environ, {"SIDECAR_PLUGIN": "gh-acme"}):
+            one = sidecar.gh_config_dir()
+        with mock.patch.dict(os.environ, {"SIDECAR_PLUGIN": "gh-other"}):
+            two = sidecar.gh_config_dir()
+        self.assertNotEqual(one, two)
+        self.assertIn("gh-acme", one)
+        self.assertIn("gh-other", two)
+
     def test_prompts_are_disabled(self):
         env = sidecar.child_env("t")
         self.assertEqual(env["GH_PROMPT_DISABLED"], "1",
