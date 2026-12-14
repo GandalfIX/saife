@@ -257,6 +257,27 @@
         );
     }
 
+    /// A sibling diagnostic binary, found the way the launcher is: beside the
+    /// test profile directory first, in `deps/` second.
+    fn bin_under_test(name: &str) -> PathBuf {
+        let exe = std::env::current_exe().expect("current test exe");
+        let deps = exe.parent().expect("deps directory");
+        let candidates = [
+            deps.parent().map(|profile| profile.join(name)),
+            Some(deps.join(name)),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        panic!(
+            "{name} not found near {}: build it first (`cargo build --features mxc-backend \
+             --bin clipboard-probe`)",
+            exe.display()
+        );
+    }
+
     /// A scratch directory that removes itself, so a failed assertion does not
     /// leave host state behind (the test grants nothing outside it).
     struct Scratch(PathBuf);
@@ -333,6 +354,7 @@
             // The live legs read the child's output, so they capture it.
             stdio: StdioSelection::Capture,
             timeout_ms: None,
+            clipboard: crate::cli::ClipboardPolicy::None,
         }
     }
 
@@ -1037,6 +1059,147 @@
         );
     }
 
+    /// Restores the host clipboard when the live leg ends, including on a panic.
+    ///
+    /// The saved text is read through the same probe binary, unsandboxed: inside
+    /// a session reads are denied, but this `Drop` runs in the host test process.
+    /// Best effort by design - a clipboard another process owns at that instant
+    /// must not turn a passing assertion into a failure - and a clipboard that
+    /// held no *text* (an image, files) is not restored, because the probe only
+    /// speaks `CF_UNICODETEXT`.
+    struct ClipboardRestore {
+        probe: PathBuf,
+        saved: Option<String>,
+    }
+
+    impl ClipboardRestore {
+        fn capture(probe: &Path) -> Self {
+            let saved = std::process::Command::new(probe)
+                .arg("--read-only")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .and_then(|out| {
+                    out.lines()
+                        .find_map(|line| line.strip_prefix("value="))
+                        .map(str::to_string)
+                });
+            Self {
+                probe: probe.to_path_buf(),
+                saved,
+            }
+        }
+    }
+
+    impl Drop for ClipboardRestore {
+        fn drop(&mut self) {
+            if let Some(text) = &self.saved {
+                let _ = std::process::Command::new(&self.probe).arg(text).status();
+            }
+        }
+    }
+
+    /// **The clipboard grant is enforced, not just recorded.**
+    ///
+    /// The same probe binary runs in two containers and the job object's UI
+    /// limits decide each outcome: `none` (the default) denies both directions
+    /// with `ERROR_ACCESS_DENIED`, while `write` - the posture the shipped
+    /// `opencode` profile asks for - allows the write and still denies the read.
+    /// That is the whole enforceable vocabulary: a read grant (`read`/`all`) is
+    /// refused before any launch for this backend
+    /// (`backend::mxc::clipboard_unsupported`, with the measurement), so there is
+    /// no third leg here.
+    ///
+    /// Host state: the `write` leg puts a sentinel on the HOST clipboard, and
+    /// [`ClipboardRestore`] puts back whatever text was there when the leg
+    /// started (a non-text clipboard - an image, files - is not restored).
+    #[test]
+    #[ignore = "launches real ProcessContainers; run: cargo test --features mxc-backend -- --ignored"]
+    fn the_clipboard_posture_is_enforced_by_the_container() {
+        assert!(
+            std::env::var_os("SAIFE_SESSION_SID").is_none(),
+            "run this leg from a host shell: inside a session the OUTER job object's UI limits \
+             still apply to the nested container, so `write` cannot be proven to work here"
+        );
+        let launcher = launcher_under_test();
+        let probe = bin_under_test("clipboard-probe.exe");
+        // Rollback: the leg overwrites the host clipboard, so capture its text
+        // first and restore it on the way out (panic included).
+        let _restore = ClipboardRestore::capture(&probe);
+        let workspace = Scratch::plain("live-clipboard");
+
+        let run = |policy: crate::cli::ClipboardPolicy, label: &str| {
+            let counters = LaunchCounters::new();
+            let mut input = live_input(0, workspace.path(), &launcher, String::new());
+            input.filesystem = filesystem_policy(
+                workspace.path(),
+                &[],
+                &[
+                    launcher_grant(&launcher).expect("launcher directory"),
+                    // The probe is a build artifact outside the workspace.
+                    probe
+                        .parent()
+                        .expect("probe directory")
+                        .display()
+                        .to_string(),
+                    // The probe needs the system directory too: the loader maps
+                    // kernel32/user32 from there.
+                    r"C:\Windows".to_string(),
+                ],
+                &[],
+                None,
+                &launcher,
+                &[],
+            )
+            .expect("no deny in this session covers a grant");
+            input.network.proxy_port = None;
+            input.clipboard = policy;
+            input.command = format!("\"{}\" saife-live-{label}", probe.display());
+
+            let outcome = launch_session(
+                counters.as_ref(),
+                None,
+                None,
+                &launcher,
+                SessionBudget::default(),
+                &input,
+            )
+            .unwrap_or_else(|e| panic!("{label}: the session must launch: {e:#}"));
+            let out = stdout_of(&outcome);
+            println!(
+                "EVIDENCE clipboard policy={policy:?} exit={:?} stdout={out:?}",
+                outcome.exit_code
+            );
+            assert_eq!(
+                outcome.exit_code,
+                Some(0),
+                "{label}: the probe always exits 0; stderr={:?}",
+                stderr_of(&outcome)
+            );
+            out
+        };
+
+        let none = run(crate::cli::ClipboardPolicy::None, "none");
+        assert!(
+            none.contains("write=denied:5"),
+            "none must refuse the write with ERROR_ACCESS_DENIED: {none:?}"
+        );
+        assert!(
+            none.contains("read=denied:data:5"),
+            "none must refuse the read too: {none:?}"
+        );
+
+        let write = run(crate::cli::ClipboardPolicy::Write, "write");
+        assert!(
+            write.contains("write=ok"),
+            "the write half is the point of the grant: {write:?}"
+        );
+        assert!(
+            write.contains("read=denied:data:5"),
+            "write must NOT widen into read: {write:?}"
+        );
+    }
+
     /// **P3.4 (B), the protection that had to survive: a credential directory.**
     ///
     /// The profile itself is granted read-write (that is what makes a tool with
@@ -1679,6 +1842,7 @@
             timeout_ms: Some(180_000),
             // These sessions read the child's output, so they capture it.
             stdio: StdioSelection::Capture,
+            clipboard: crate::cli::ClipboardPolicy::None,
         }
     }
 

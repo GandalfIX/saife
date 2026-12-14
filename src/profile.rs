@@ -118,6 +118,7 @@ fn show_profile_inner(name: &str, expanded: bool) -> Result<i32> {
             network: resolve_network_slice(&raw.network),
             limits: resolve_limits_slice(&raw.limits),
             runner: resolve_runner_slice(&raw.runner),
+            ui: resolve_ui_slice(&raw.ui),
         };
         let groups_expanded = expand_groups_for_show(&groups);
         println!("{}", to_expanded_json(&resolved, &groups_expanded));
@@ -181,6 +182,11 @@ pub fn to_expanded_json(
         // every profile that predates the field resolves to.
         "runner": {
             "sync": { "paths": resolved.runner.paths },
+        },
+        // The clipboard posture, resolved (never `null`): "none" is the default
+        // a profile that predates the section gets.
+        "ui": {
+            "clipboard": resolved.ui.clipboard.as_str(),
         }
     });
     serde_json::to_string_pretty(&expanded).unwrap_or_else(|_| "{}".into())
@@ -902,6 +908,10 @@ pub struct ResolvedProfile {
     pub network: NetworkSlice,
     pub limits: LimitsSlice,
     pub runner: RunnerSyncSlice,
+    /// What the workload may do with the host UI surface. Today only the
+    /// clipboard has a switch; the rest of the mxc `ui` section stays pinned by
+    /// the backend.
+    pub ui: UiSlice,
 }
 
 /// `"extends": "parent"` or `"extends": ["a", "b"]`. Untagged, so the single-parent
@@ -960,6 +970,9 @@ pub struct RawProfile {
     /// What the build runner copies into its container (see [`RawRunner`]).
     #[serde(default)]
     pub runner: Option<RawRunner>,
+    /// What the workload may do with the host's UI surface (see [`RawUi`]).
+    #[serde(default)]
+    pub ui: Option<RawUi>,
     #[serde(default)]
     pub workdir: Option<Workdir>,
 }
@@ -1122,6 +1135,38 @@ pub struct RunnerSyncSlice {
     pub paths: Vec<String>,
 }
 
+/// `ui` block: what the workload may do with the host's UI surface.
+///
+/// Only the clipboard is a profile choice. The other half of the mxc `ui`
+/// section is pinned by the backend on purpose: `disable` stays `false` because
+/// the Win32k ban kills every managed runtime (see `docs/research/backends/
+/// process-container/clr-startup-failure.md`), and input injection stays off.
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct RawUi {
+    /// `none` (default) | `read` | `write` | `all`. See
+    /// [`crate::cli::ClipboardPolicy`]: `write` is what a TUI's own copy needs,
+    /// `read` exposes whatever the user last copied.
+    #[serde(default)]
+    pub clipboard: Option<crate::cli::ClipboardPolicy>,
+}
+
+/// The `ui` slice of a profile, after merging `extends`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UiSlice {
+    pub clipboard: crate::cli::ClipboardPolicy,
+}
+
+/// Resolve the `ui` slice from the raw block. No validation here: the enum
+/// parsed (or the file would not have loaded), and the default is [`none`].
+///
+/// [`none`]: crate::cli::ClipboardPolicy::None
+fn resolve_ui_slice(raw: &Option<RawUi>) -> UiSlice {
+    UiSlice {
+        clipboard: raw.as_ref().and_then(|u| u.clipboard).unwrap_or_default(),
+    }
+}
+
 /// The set of top-level keys a v1 profile accepts. Used by
 /// [`suggest_unknown_key`] to emit "Did you mean X?" hints (AC-5.13).
 pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
@@ -1132,6 +1177,7 @@ pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "network",
     "limits",
     "runner",
+    "ui",
     "workdir",
 ];
 
@@ -1275,6 +1321,7 @@ pub fn load_and_resolve(name: &str, cwd: &Path) -> Result<ResolvedProfile> {
         network: resolve_network_slice(&raw.network),
         limits: resolve_limits_slice(&raw.limits),
         runner: resolve_runner_slice(&raw.runner),
+        ui: resolve_ui_slice(&raw.ui),
     })
 }
 
@@ -1355,6 +1402,7 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
     let mut prompt_secs: Vec<(String, u32)> = Vec::new();
     let mut workload_secs: Vec<(String, u32)> = Vec::new();
     let mut runner_paths: Vec<String> = Vec::new();
+    let mut clipboard: Vec<(String, crate::cli::ClipboardPolicy)> = Vec::new();
 
     for (spelled, part) in parts {
         // The refusal must name the PARENT, not the spelling: a profile reached as
@@ -1405,6 +1453,11 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
             && let Some(s) = &r.sync
         {
             runner_paths.extend(s.paths.iter().cloned());
+        }
+        if let Some(u) = &part.ui
+            && let Some(v) = u.clipboard
+        {
+            clipboard.push((n.to_string(), v));
         }
     }
 
@@ -1492,6 +1545,12 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
                 }),
             })
         },
+        ui: Some(RawUi {
+            clipboard: match child.ui.as_ref().and_then(|u| u.clipboard) {
+                Some(v) => Some(v),
+                None => agree("ui.clipboard", &clipboard)?,
+            },
+        }),
         workdir: None,
     })
 }
@@ -1661,6 +1720,14 @@ fn merge_profiles(parent: RawProfile, child: RawProfile) -> RawProfile {
         network,
         limits,
         runner,
+        ui: match (parent.ui, child.ui) {
+            (Some(p), Some(c)) => Some(RawUi {
+                clipboard: c.clipboard.or(p.clipboard),
+            }),
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        },
         workdir: child.workdir.or(parent.workdir),
     }
 }
@@ -2547,6 +2614,7 @@ mod tests {
             },
             limits: LimitsSlice::default(),
             runner: RunnerSyncSlice::default(),
+            ui: UiSlice::default(),
         };
         let groups_expanded: Vec<(String, Vec<PathBuf>)> =
             vec![("python_runtime".into(), vec![PathBuf::from(r"C:\Py312")])];
@@ -2562,6 +2630,10 @@ mod tests {
         assert_eq!(v["network"]["block"], false);
         assert_eq!(v["network"]["allow_domain"][0], "api.anthropic.com");
         assert_eq!(v["network"]["profile"], "minimal");
+        assert_eq!(
+            v["ui"]["clipboard"], "none",
+            "a profile without `ui` resolves to the default-deny posture"
+        );
     }
 
     /// `--expanded` must not present one tree under two postures: a group grant
@@ -2725,6 +2797,7 @@ mod tests {
                 workload_timeout_secs: None,
             },
             runner: RunnerSyncSlice::default(),
+            ui: UiSlice::default(),
         };
         let json = to_expanded_json(&resolved, &[]);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -2922,6 +2995,7 @@ mod tests {
                 workload_timeout_secs: Some(3600),
             },
             runner: RunnerSyncSlice::default(),
+            ui: UiSlice::default(),
         };
         let v: serde_json::Value = serde_json::from_str(&to_expanded_json(&resolved, &[])).unwrap();
         assert_eq!(v["limits"]["prompt_timeout_secs"], 30);
@@ -4215,5 +4289,67 @@ mod tests {
             eff.files
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `ui.clipboard` is `none` when absent, parses the four spellings, refuses
+    /// anything else, and follows the same merge rule as the other scalars: the
+    /// child wins, disagreeing parents need the child to choose.
+    #[test]
+    fn ui_clipboard_defaults_to_none_and_follows_the_merge_rule() {
+        let parse =
+            |body: &str| -> RawProfile { serde_json::from_str(body).expect("profile JSON parses") };
+
+        let absent = parse(r#"{"meta":{"name":"x","schema_version":1}}"#);
+        assert_eq!(
+            resolve_ui_slice(&absent.ui).clipboard,
+            crate::cli::ClipboardPolicy::None,
+            "a profile that predates the section stays default-deny"
+        );
+
+        for (spelling, expected) in [
+            ("none", crate::cli::ClipboardPolicy::None),
+            ("read", crate::cli::ClipboardPolicy::Read),
+            ("write", crate::cli::ClipboardPolicy::Write),
+            ("all", crate::cli::ClipboardPolicy::All),
+        ] {
+            let raw = parse(&format!(
+                r#"{{"meta":{{"name":"x","schema_version":1}},"ui":{{"clipboard":"{spelling}"}}}}"#
+            ));
+            assert_eq!(resolve_ui_slice(&raw.ui).clipboard, expected);
+        }
+
+        assert!(
+            serde_json::from_str::<RawProfile>(
+                r#"{"meta":{"name":"x","schema_version":1},"ui":{"clipboard":"both"}}"#
+            )
+            .is_err(),
+            "an unknown mode must be a parse error, not a silent `none`"
+        );
+        assert!(
+            serde_json::from_str::<RawProfile>(
+                r#"{"meta":{"name":"x","schema_version":1},"ui":{"clipbord":"write"}}"#
+            )
+            .is_err(),
+            "a misspelled key still fails closed (deny_unknown_fields)"
+        );
+
+        let parent = parse(r#"{"meta":{"name":"p","schema_version":1},"ui":{"clipboard":"read"}}"#);
+        let child = parse(r#"{"meta":{"name":"c","schema_version":1},"ui":{"clipboard":"write"}}"#);
+        let merged = merge_profiles(parent, child);
+        assert_eq!(
+            resolve_ui_slice(&merged.ui).clipboard,
+            crate::cli::ClipboardPolicy::Write,
+            "the child's choice wins over the parent's"
+        );
+
+        let a = parse(r#"{"meta":{"name":"a","schema_version":1},"ui":{"clipboard":"read"}}"#);
+        let b = parse(r#"{"meta":{"name":"b","schema_version":1},"ui":{"clipboard":"all"}}"#);
+        let undecided = parse(r#"{"meta":{"name":"c","schema_version":1}}"#);
+        let err = merge_parent_set(&[("a".into(), a), ("b".into(), b)], &undecided)
+            .expect_err("parents that disagree must not silently pick one");
+        assert!(
+            format!("{err}").contains("ui.clipboard"),
+            "the refusal names the key: {err}"
+        );
     }
 }

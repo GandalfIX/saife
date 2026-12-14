@@ -90,6 +90,7 @@
 // `process_container_config`, `MxcBackend`.
 #![cfg_attr(not(test), allow(dead_code))]
 
+use crate::cli::ClipboardPolicy;
 use crate::paths::path_key;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -522,6 +523,10 @@ pub struct MxcSessionInput {
     /// workload needs and what the CLI's stdio decision selects when this process
     /// has a terminal.
     pub stdio: StdioSelection,
+    /// What the workload may do with the host clipboard. `None` (default) is the
+    /// default-deny posture the container has always had; `Write` is what a TUI
+    /// needs for its own copy action. Mapped to `ui.clipboard` below.
+    pub clipboard: ClipboardPolicy,
 }
 
 impl fmt::Debug for MxcSessionInput {
@@ -538,6 +543,7 @@ impl fmt::Debug for MxcSessionInput {
             .field("network", &self.network)
             .field("timeout_ms", &self.timeout_ms)
             .field("stdio", &self.stdio)
+            .field("clipboard", &self.clipboard)
             .finish()
     }
 }
@@ -2385,17 +2391,25 @@ pub fn build_request(
         // The cost, accepted deliberately and not hidden: the child may now enter
         // Win32k at all — create windows and reach that large kernel attack
         // surface — which is precisely what the mitigation existed to remove.
-        // Everything else stays closed: clipboard and input injection are pinned
-        // default-deny here, and the ten `JOB_OBJECT_UILIMIT_*` restrictions
-        // `resolve_ui_restrictions` derives from `processContainer.ui` are still
-        // emitted. Do not "tidy" this back to the default;
+        // Everything else stays closed by default: input injection is pinned off
+        // here, and the clipboard mask comes from the caller's resolved posture
+        // (`--clipboard` over the profile's `ui.clipboard`), still emitted as the
+        // ten `JOB_OBJECT_UILIMIT_*` restrictions `resolve_ui_restrictions`
+        // derives from `processContainer.ui`. `none` stays the default: an agent
+        // that can write the clipboard can overwrite what the user just copied.
+        // Do not "tidy" this back to the default;
         // `sdk_ui_policy_default_is_still_the_win32k_ban_we_explicitly_escape`
         // is what tells us if a bump ever moves the default out from under it.
-        // Evidence: `docs/research/backends/process-container/clr-startup-failure.md`.
+        // Evidence: `docs/research/backends/process-container/clr-startup-failure.md`
+        // and the live clipboard leg (`net::mxc::live`).
         ui: contract::OptionalField::present(contract::Ui {
             disable: contract::OptionalField::present(false),
-            // Default-deny: the child keeps no clipboard and cannot inject input.
-            clipboard: contract::OptionalField::present(contract::UiClipboard::None),
+            clipboard: contract::OptionalField::present(match input.clipboard {
+                ClipboardPolicy::None => contract::UiClipboard::None,
+                ClipboardPolicy::Read => contract::UiClipboard::Read,
+                ClipboardPolicy::Write => contract::UiClipboard::Write,
+                ClipboardPolicy::All => contract::UiClipboard::All,
+            }),
             injection: contract::OptionalField::present(false),
         }),
         // Identity-less deployment: `allowedProxyPeer` is left unset because an

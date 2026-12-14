@@ -105,6 +105,11 @@ pub struct SessionRequest<'a> {
     /// the vectors it actually applies (see `caps::Applied`), so the two cannot
     /// drift from their own launch.
     pub no_capabilities: bool,
+    /// The resolved clipboard posture (`--clipboard` over the profile's
+    /// `ui.clipboard`). Enforced by the `mxc` backend; the AppContainer backend
+    /// has no UI-limit plumbing and only records it.
+    #[cfg_attr(not(feature = "mxc-backend"), allow(dead_code))]
+    pub clipboard: crate::cli::ClipboardPolicy,
     /// The workload, verbatim: `argv[0]` is the program, the rest are its words.
     pub cmd: &'a [String],
 }

@@ -3,7 +3,7 @@
 //! Grammar (AC-4.13):
 //!   filter  := clause ( "&" clause )*
 //!   clause  := key ( "=" | "~=" | ">=" | "<=" ) value
-//!   key     := "op" | "disposition" | "host" | "path" | "ts" | "pid" | "seq" | "source" | "scope" | "suffix" | "persisted" | "reason" | "suppressed" | "tier" | "tier_source" | "tier_needs_dacl_augmentation" | "elevated" | "proxy_endpoint" | "expected_tier" | "fs_workspace" | "fs_readwrite" | "fs_readonly" | "fs_deny" | "net_posture" | "net_allow" | "req_id"
+//!   key     := "op" | "disposition" | "host" | "path" | "ts" | "pid" | "seq" | "source" | "scope" | "suffix" | "persisted" | "reason" | "suppressed" | "tier" | "tier_source" | "tier_needs_dacl_augmentation" | "elevated" | "proxy_endpoint" | "expected_tier" | "fs_workspace" | "fs_readwrite" | "fs_readonly" | "fs_deny" | "net_posture" | "net_allow" | "ui_clipboard" | "req_id"
 //!   value   := bare-string (no & or = chars)
 //!
 //! Semantics:
@@ -95,6 +95,11 @@ const KNOWN_KEYS: &[&str] = &[
     // crates.io" without reading every chain.
     "net_posture",
     "net_allow",
+    // The clipboard posture the session launched with (`none`/`read`/`write`/
+    // `all`; absent on the AppContainer path, which records no UI facts). An enum
+    // like `net_posture`, so `ui_clipboard=write` asks exactly the sessions whose
+    // workload could replace the user's clipboard.
+    "ui_clipboard",
     // The HTTP status of a facade answer (and of the capability checks, which
     // reuse it). Written since P4.1 and never registered, so `status=404` could
     // not be asked - the same defect this list exists to prevent.
@@ -168,6 +173,7 @@ const ENUM_KEYS: &[&str] = &[
     "tier_source",
     "expected_tier",
     "net_posture",
+    "ui_clipboard",
 ];
 
 impl Filter {
@@ -575,6 +581,16 @@ mod tests {
     fn missing_key_does_not_match() {
         let f = Filter::parse("op=CONNECT").unwrap();
         assert!(!f.matches(&leaf(&[("host", json!("x"))])));
+    }
+
+    /// The clipboard posture is an enum key like `net_posture`: askable, and a
+    /// leaf from a backend that never recorded one simply does not match.
+    #[test]
+    fn the_clipboard_posture_is_filterable() {
+        let f = Filter::parse("ui_clipboard=write").unwrap();
+        assert!(f.matches(&leaf(&[("ui_clipboard", json!("write"))])));
+        assert!(!f.matches(&leaf(&[("ui_clipboard", json!("none"))])));
+        assert!(!f.matches(&leaf(&[("net_posture", json!("blocked"))])));
     }
 
     /// Both egress keys are part of the grammar, and each is typed the way the

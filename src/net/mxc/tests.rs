@@ -38,6 +38,7 @@
             allow_host_loopback: false,
             timeout_ms: Some(60_000),
             stdio: StdioSelection::Capture,
+            clipboard: crate::cli::ClipboardPolicy::None,
         }
     }
 
@@ -473,6 +474,37 @@
             "the section must be SUPPLIED, not merely equal to the default: an absent ui is the \
              Win32k ban"
         );
+    }
+
+    /// The clipboard posture is the caller's resolved policy, mapped 1:1 onto the
+    /// SDK's `ui.clipboard`. A `write` grant must not widen into `read`, and the
+    /// two pinned neighbours (Win32k escape, injection off) do not depend on it.
+    #[test]
+    fn build_request_carries_the_resolved_clipboard_policy() {
+        use crate::cli::ClipboardPolicy as Ours;
+
+        for (ours, sdk) in [
+            (Ours::None, ClipboardPolicy::None),
+            (Ours::Read, ClipboardPolicy::Read),
+            (Ours::Write, ClipboardPolicy::Write),
+            (Ours::All, ClipboardPolicy::All),
+        ] {
+            let mut i = input();
+            i.clipboard = ours;
+            let request = build(&i);
+            assert_eq!(
+                request.policy.ui.clipboard, sdk,
+                "{ours:?} must map to the SDK's {sdk:?}"
+            );
+            assert!(
+                !request.policy.ui.disable,
+                "the Win32k escape is not the clipboard caller's to change"
+            );
+            assert!(
+                !request.policy.ui.injection,
+                "input injection stays off whatever the clipboard posture is"
+            );
+        }
     }
 
     /// Canary on the SDK default the explicit set above exists to escape.

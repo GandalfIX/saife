@@ -70,6 +70,65 @@ pub const MXC_LAUNCHER_MISSING: &str = "`--backend mxc` needs `saife-launch.exe`
 saife binary: rebuild with `cargo build --release --features mxc-backend` (the wrapper is a \
 required bin of that feature)";
 
+/// What a session's workload may do with the host clipboard.
+///
+/// The `mxc` backend enforces this as job-object UI limits
+/// (`JOB_OBJECT_UILIMIT_READCLIPBOARD`/`_WRITECLIPBOARD`), the same mask its
+/// `ui.clipboard` contract field becomes, and records it on the `SESSION_START`
+/// leaf. The `appcontainer` backend has no UI-limit plumbing yet: it records the
+/// value and enforces nothing, which is stated in the flag's help rather than
+/// pretended away.
+///
+/// `none` is the default because a prompt-driven workload that can read the
+/// clipboard can read whatever secret the user copied a second ago; `write` is
+/// the narrower half that a TUI needs for its own "copy" action (opencode v2),
+/// and it is what the shipped `opencode` profile asks for.
+///
+/// `read`/`all` exist so the vocabulary (and the profile schema) is complete,
+/// but the `mxc` backend **refuses** them before launch: with the job-object
+/// restriction lifted, the container's token still cannot open clipboard data
+/// (`GetClipboardData` -> `ERROR_INVALID_HANDLE 6`), so the grant would do
+/// nothing. See `crate::backend::mxc::clipboard_unsupported`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardPolicy {
+    /// Deny both directions. A workload's clipboard write fails with
+    /// `ERROR_ACCESS_DENIED (5)` and it cannot read what the user copied.
+    #[default]
+    #[value(name = "none")]
+    None,
+    /// Read only: the workload may take what the user copied last. That includes
+    /// passwords and tokens, so this is the risky half - `write` does not imply it.
+    #[value(name = "read")]
+    Read,
+    /// Write only: the workload may replace the clipboard but cannot read it.
+    /// This is what a TUI's "copy" action needs.
+    #[value(name = "write")]
+    Write,
+    /// Both directions.
+    #[value(name = "all")]
+    All,
+}
+
+impl ClipboardPolicy {
+    /// The token the profile schema, the audit leaf and `profile show
+    /// --expanded` use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::All => "all",
+        }
+    }
+}
+
+impl std::fmt::Display for ClipboardPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Decide whether a run may use the selected backend, or explain the refusal.
 ///
 /// Pure on purpose: `feature_enabled` is a parameter rather than a `cfg!` read,
@@ -364,6 +423,25 @@ pub enum Cmd {
         /// `appcontainer` backend, which has no passthrough mode.
         #[arg(long)]
         no_interactive: bool,
+
+        /// Let the workload use the host clipboard: `none` (default), `read`,
+        /// `write` or `all`.
+        ///
+        /// `write` is what an interactive tool needs for its own copy action (a
+        /// TUI such as opencode v2, an editor): the workload may replace the
+        /// clipboard but cannot read it. `read` is the riskier half - the
+        /// workload can take whatever you last copied, including a password or
+        /// token - and it is not implied by `write`; `all` is both. Overrides the
+        /// profile's `ui.clipboard`.
+        ///
+        /// Enforced by the `mxc` backend as job-object UI limits. The
+        /// `appcontainer` backend has no UI-limit plumbing yet, so there the
+        /// value is recorded on the audit leaf but not enforced. `read` and
+        /// `all` are refused by the `mxc` backend at session start: the
+        /// container's token cannot open clipboard data, so the grant would do
+        /// nothing (the refusal names the measurement and the remedy).
+        #[arg(long, value_enum, value_name = "MODE")]
+        clipboard: Option<ClipboardPolicy>,
 
         /// Network profile name: none | minimal | developer.
         #[arg(long, value_name = "NAME")]
@@ -731,6 +809,49 @@ mod tests {
         );
     }
 
+    /// `--clipboard` is absent by default (the profile decides, and `none` is
+    /// the resolved default), takes the four spellings, and refuses anything
+    /// else instead of silently falling back to `none`.
+    #[test]
+    fn the_clipboard_flag_is_optional_and_strict() {
+        let cli = Cli::parse_from(["saife", "run", "--", "cmd"]);
+        let Cmd::Run { clipboard, .. } = cli.cmd else {
+            panic!("expected Cmd::Run");
+        };
+        assert_eq!(
+            clipboard, None,
+            "absent means the profile decides, which defaults to none"
+        );
+
+        let cli = Cli::parse_from(["saife", "run", "--clipboard", "write", "--", "cmd"]);
+        let Cmd::Run { clipboard, cmd, .. } = cli.cmd else {
+            panic!("expected Cmd::Run");
+        };
+        assert_eq!(clipboard, Some(ClipboardPolicy::Write));
+        assert_eq!(
+            cmd,
+            vec!["cmd".to_string()],
+            "the mode must not swallow the workload"
+        );
+
+        for (spelling, expected) in [
+            ("none", ClipboardPolicy::None),
+            ("read", ClipboardPolicy::Read),
+            ("all", ClipboardPolicy::All),
+        ] {
+            let cli = Cli::parse_from(["saife", "run", "--clipboard", spelling, "--", "cmd"]);
+            let Cmd::Run { clipboard, .. } = cli.cmd else {
+                panic!("expected Cmd::Run");
+            };
+            assert_eq!(clipboard, Some(expected));
+        }
+
+        assert!(
+            Cli::try_parse_from(["saife", "run", "--clipboard", "both", "--", "cmd"]).is_err(),
+            "an unknown mode must be a parse error, never a silent `none`"
+        );
+    }
+
     #[test]
     fn parse_runner_status() {
         let cli = Cli::parse_from(["saife", "runner", "status"]);
@@ -866,17 +987,32 @@ mod tests {
     /// session than the one that just failed.
     #[test]
     fn the_retry_command_is_the_operators_own_command_with_the_other_backend() {
-        let argv = |args: &[&str]| -> Vec<String> {
-            args.iter().map(|s| s.to_string()).collect()
-        };
+        let argv = |args: &[&str]| -> Vec<String> { args.iter().map(|s| s.to_string()).collect() };
         // No --backend given: insert it after the subcommand.
         assert_eq!(
-            appcontainer_retry_command(&argv(&["saife", "run", "--allow-cwd", "--", "cmd", "/c", "echo", "ok"])),
+            appcontainer_retry_command(&argv(&[
+                "saife",
+                "run",
+                "--allow-cwd",
+                "--",
+                "cmd",
+                "/c",
+                "echo",
+                "ok"
+            ])),
             "saife run --backend appcontainer --allow-cwd -- cmd /c echo ok"
         );
         // An explicit --backend mxc is REPLACED, never duplicated.
         assert_eq!(
-            appcontainer_retry_command(&argv(&["saife", "run", "--backend", "mxc", "--allow-cwd", "--", "cmd"])),
+            appcontainer_retry_command(&argv(&[
+                "saife",
+                "run",
+                "--backend",
+                "mxc",
+                "--allow-cwd",
+                "--",
+                "cmd"
+            ])),
             "saife run --backend appcontainer --allow-cwd -- cmd"
         );
         // The `=` form normalizes to the space form the CLI also accepts.
@@ -896,7 +1032,10 @@ mod tests {
     #[test]
     fn the_unavailable_tier_line_names_the_issue_before_the_retry_command() {
         assert!(MXC_UNAVAILABLE_PREFIX.contains("tier"));
-        assert!(MXC_UNAVAILABLE_PREFIX.ends_with("retry with: "), "{MXC_UNAVAILABLE_PREFIX}");
+        assert!(
+            MXC_UNAVAILABLE_PREFIX.ends_with("retry with: "),
+            "{MXC_UNAVAILABLE_PREFIX}"
+        );
     }
 
     #[test]
