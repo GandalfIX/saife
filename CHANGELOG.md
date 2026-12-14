@@ -45,7 +45,11 @@ field.
   `--repo`/`--hostname` override that is not declared is refused before any process starts. This is
   the shape a sandboxed `gh` needs: the CLI speaks HTTPS only, so the plain-HTTP facade cannot be
   its upstream, and the alternative — a token in the workload's environment — is the leak the
-  credential store exists to prevent.
+  credential store exists to prevent. An opencode skill ships beside it (`agents/opencode/`) so an
+  agent learns the mount, the argv rules and the stdin path instead of trying the real host and
+  reporting the policy denial as a bug. `api` is exempt from the `repos` allow-list it cannot
+  bound, and a `repo` field on `api` is refused (`api_takes_no_repo`) because `gh api` has no
+  `--repo` flag.
 
 - **The clipboard is a per-session grant: `--clipboard none|read|write|all`, profile
   `ui.clipboard`.** `none` stays the default and is the `mxc` backend's job-object

@@ -25,6 +25,7 @@ Contents
   plugins/gh-gateway/README.md        policy file, accepted verbs, limits
   plugins/gh-gateway/gh-gateway.example.json
                                       example policy - copy and narrow it
+  plugins/gh-gateway/agents/opencode/ the agent skill that teaches opencode to use it
   THIRD-PARTY-LICENSES.md            license texts of every bundled dependency
   saife-<version>-sbom-<arch>.cdx.json
                                       machine-readable SBOM (CycloneDX 1.6)
@@ -65,6 +66,10 @@ Install (2 minutes)
                  %USERPROFILE%\.saife\gh-gateway.json
      Then narrow that policy file (verbs, repos) and store a fine-grained token
      with  saife secret set gh-gateway GITHUB_TOKEN  (it reads standard input).
+     For opencode, also copy
+         plugins\gh-gateway\agents\opencode\SKILL.md
+     to  %USERPROFILE%\.config\opencode\skills\gh-gateway\SKILL.md
+     and check it with:  opencode debug skill
 
 
 Verify the installation

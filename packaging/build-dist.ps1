@@ -185,6 +185,11 @@ New-Item -ItemType Directory -Path $ghDst -Force | Out-Null
 Copy-Item (Join-Path $ghSrc 'plugin.json'), (Join-Path $ghSrc 'sidecar.py'),
           (Join-Path $ghSrc 'README.md'), (Join-Path $ghSrc 'gh-gateway.example.json') `
           -Destination $ghDst
+# The agent skill travels with the plugin: an agent that does not know the mount
+# exists calls the real GitHub host, gets a policy denial, and reports it as a bug.
+New-Item -ItemType Directory -Path (Join-Path $ghDst 'agents/opencode') -Force | Out-Null
+Copy-Item (Join-Path $ghSrc 'agents/opencode/SKILL.md') `
+          -Destination (Join-Path $ghDst 'agents/opencode')
 
 Copy-Item (Join-Path $PSScriptRoot 'README.txt') -Destination $dist
 

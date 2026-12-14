@@ -125,6 +125,29 @@ class SinkRefusesRawValues(unittest.TestCase):
             self.assertEqual(code, 400, body)
             self.assertIn(b"override the call target", body)
 
+    def test_api_refuses_a_repo_field_with_the_shape_gh_accepts(self):
+        # `gh api` has no --repo: appending one made gh answer its usage text.
+        with no_spawn(self), mock.patch.object(sidecar, "POLICY", policy()):
+            code, body, meta = sidecar.run_gh("api", "acme/app",
+                                              ["repos/acme/app/pulls"], b"",
+                                              credential=CRED)
+        self.assertEqual(code, 400)
+        self.assertIn(b"api_takes_no_repo", body)
+        self.assertEqual(meta["outcome"], "refused:api_takes_no_repo")
+
+    def test_api_is_exempt_from_the_repo_allow_list(self):
+        # A policy that declares `repos` must not make `api` unusable: `api`
+        # addresses the repository in its path, and the list cannot bound it.
+        FakeProc.mode = "ok"
+        with mock.patch.object(sidecar, "POLICY", policy()), \
+                mock.patch.object(sidecar.subprocess, "Popen", FakeProc):
+            code, _body, _meta = sidecar.run_gh("api", None, ["repos/acme/app/pulls"],
+                                                b"", credential=CRED)
+        self.assertEqual(code, 200)
+        argv = FakeProc.instances[-1].argv
+        self.assertNotIn("--repo", argv, "gh api would reject the flag")
+        self.assertEqual(argv[1:], ["api", "repos/acme/app/pulls"])
+
     def test_a_repo_outside_the_allow_list_is_refused(self):
         with no_spawn(self), mock.patch.object(sidecar, "POLICY", policy()):
             code, body, _meta = sidecar.run_gh("pr list", "other/private", [], b"",

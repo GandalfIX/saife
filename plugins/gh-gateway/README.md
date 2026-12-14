@@ -174,9 +174,12 @@ curl.exe -s -X POST http://gh.sandbox.invalid/exec -H "content-type: application
 
 **`api` is the escape hatch, and it steps around `repos`.** `gh api` takes a path,
 not a repository, so the allow-list cannot bound it: `api` with
-`repos/other/private/issues` reads that repository if the token may. Declare `api`
-only when the token itself is narrow (the provider's scope is then the boundary),
-or leave it out and declare the concrete verbs the agent actually needs.
+`repos/other/private/issues` reads that repository if the token may. Two
+consequences, both enforced: `api` is exempt from `repo_required` (the list cannot
+apply to it), and sending a `repo` field with `api` is a `400 api_takes_no_repo`
+because `gh api` has no `--repo` flag. Declare `api` only when the token itself is
+narrow (the provider's scope is then the boundary), or leave it out and declare
+the concrete verbs the agent actually needs.
 
 ## Audit
 

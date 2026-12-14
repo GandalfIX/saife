@@ -431,17 +431,26 @@ def run_gh(verb: str, repo: str | None, args: list, stdin: bytes,
     if not POLICY.get("verbs") or verb not in POLICY["verbs"]:
         meta["outcome"] = "refused:verb_not_declared"
         return 403, f"verb_not_declared: {verb}".encode(), meta
-    if repo is not None:
+    if verb == "api" and repo is not None:
+        # `gh api` has no `--repo` (it answers "unknown flag"), and the repository
+        # belongs in the path (`repos/owner/name/...`). Refuse the field by name
+        # rather than spawning a call gh will reject with its usage text.
+        meta["outcome"] = "refused:api_takes_no_repo"
+        return (400, b"api_takes_no_repo: gh api addresses the repository in its path "
+                     b"(repos/owner/name/...); omit 'repo'", meta)
+    if verb != "api" and repo is not None:
         if not isinstance(repo, str) or not REPO_RE.match(repo):
             meta["outcome"] = "refused:repo"
             return 400, b"repo must look like 'owner/name'", meta
         if not repo_allowed(repo):
             meta["outcome"] = "refused:repo_not_declared"
             return 403, f"repo_not_declared: {repo}".encode(), meta
-    elif POLICY.get("repos"):
+    elif verb != "api" and POLICY.get("repos"):
         # With an allow-list declared, a call that names no repo would run
         # against whatever remote the working directory happens to have, which is
         # the one repository the operator did not choose. Require the name.
+        # `api` is exempt: it addresses the repository in its path and the list
+        # cannot bound it anyway, so requiring a name would only break the verb.
         meta["outcome"] = "refused:repo_required"
         return 400, b"repo_required: this policy declares repos, so every call names one", meta
     if not isinstance(args, list):
@@ -695,17 +704,22 @@ class Handler(BaseHTTPRequestHandler):
         if not POLICY.get("verbs") or verb not in POLICY["verbs"]:
             refuse(403, f"verb_not_declared: {verb}", "refused:verb_not_declared")
             return
-        if repo is not None:
+        if verb == "api" and repo is not None:
+            refuse(400, "api_takes_no_repo: gh api addresses the repository in its path "
+                        "(repos/owner/name/...); omit 'repo'", "refused:api_takes_no_repo")
+            return
+        if verb != "api" and repo is not None:
             if not isinstance(repo, str) or not REPO_RE.match(repo):
                 refuse(400, "repo must look like 'owner/name'", "refused:repo")
                 return
             if not repo_allowed(repo):
                 refuse(403, f"repo_not_declared: {repo}", "refused:repo_not_declared")
                 return
-        elif POLICY.get("repos"):
+        elif verb != "api" and POLICY.get("repos"):
             # Declaring `repos` and then letting a call omit the repo would run it
             # against the workspace's own remote - the one repository the
-            # operator did not name.
+            # operator did not name. `api` is exempt: it addresses the repository
+            # in its path, and the list cannot bound it anyway.
             refuse(400, "repo_required: this policy declares repos, so every call names one",
                    "refused:repo_required")
             return
