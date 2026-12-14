@@ -243,6 +243,47 @@ another repository, but `api` takes a path and steps around it — so either lea
 token scoped to that single repository. With both, a bug in the policy still
 cannot read the other repository.
 
+### Code once, config per instance
+
+Copying `sidecar.py` per repository is the wrong shape: it drifts on the first
+edit. An instance needs two things of its own — a **name** (which keys the policy
+and the token) and a **policy file** — and nothing else:
+
+```powershell
+# from the installed plugin directory
+pwsh -File new-instance.ps1 -Name gh-acme -Repo acme/app
+```
+
+It creates `%USERPROFILE%\.saife\plugins\gh-acme\plugin.json` plus a
+`sidecar.py` that is a **hard link** to this one — the same file under a second
+name, so an edit (or a `git pull` of a fixed copy) reaches every instance — and
+writes `%USERPROFILE%\.saife\gh-acme.json` with the verbs and the one repository.
+Then two commands, once per instance:
+
+```powershell
+echo <token scoped to acme/app> | saife secret set gh-acme GITHUB_TOKEN
+saife run --block-net --plugin gh-acme -- <agent>
+```
+
+`-Verbs`, `-MaxOutputMb`, `-TimeoutSeconds`, `-Concurrent`, `-Root`, `-PolicyDir`
+and `-WhatIf` exist for the rest. A hard link needs no admin rights and no
+developer mode, unlike a symbolic link; it does need the same volume, which the
+two `%USERPROFILE%` paths always share.
+
+One maintenance rule: an **upgrade replaces the source file**, and a replaced file
+breaks the link — the instance keeps the old code. Re-link after an upgrade:
+
+```powershell
+Remove-Item "$env:USERPROFILE\.saife\plugins\gh-acme\sidecar.py"
+New-Item -ItemType HardLink -Path "$env:USERPROFILE\.saife\plugins\gh-acme\sidecar.py" `
+         -Target "$env:USERPROFILE\.saife\plugins\gh-gateway\sidecar.py"
+```
+
+One limitation remains, and it is the reason this is a workaround rather than the
+design: the **name** is still the selector, so one session per instance. See
+`docs/plans/2026-12-14-plugin-config-override.md` for the change that removes the
+instances entirely (one plugin directory, the policy chosen per session).
+
 ## Limits
 
 * **Request body: 1 MiB** (`MAX_FACADE_BODY`, enforced before the sidecar is

@@ -26,6 +26,7 @@ Contents
   plugins/gh-gateway/gh-gateway.example.json
                                       example policy - copy and narrow it
   plugins/gh-gateway/agents/opencode/ the agent skill that teaches opencode to use it
+  plugins/gh-gateway/new-instance.ps1  stamp a second instance that shares this code
   THIRD-PARTY-LICENSES.md            license texts of every bundled dependency
   saife-<version>-sbom-<arch>.cdx.json
                                       machine-readable SBOM (CycloneDX 1.6)
