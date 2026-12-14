@@ -17,8 +17,12 @@
 //!   access to its directory, and the launch then reports `0x80070002`
 //!   (file not found), not "access denied".
 //!
-//! Hence four states - absent, shim only, installed but not granted, runnable -
-//! plus, for the runnable state, whether the bare name will resolve on `PATH`.
+//! Hence five states - absent, shim only, installed but not granted, runnable,
+//! and profile unusable - plus, for the runnable state, whether the bare name
+//! will resolve on `PATH`. The fifth exists because a profile that cannot be
+//! loaded is not a grant gap: no grant question can even be asked, and calling
+//! it "does not grant it" sent a fresh machine's operator hunting a policy
+//! mistake nobody made.
 //!
 //! ## PATH and the session environment
 //!
@@ -36,9 +40,14 @@ use crate::paths::path_key;
 pub struct Harness {
     pub id: &'static str,
     pub name: &'static str,
-    /// The profile this harness ships with (or is documented with).
+    /// The profile this harness runs under.
     pub profile: &'static str,
-    /// Native executables, in preference order. The first one that exists wins.
+    /// Where this repository ships that profile, as a bundle-relative path.
+    /// `None` means it ships none, and the report must not tell an operator to
+    /// copy a file that does not exist.
+    pub shipped: Option<&'static str>,
+    /// Native executables, in preference order. The first GRANTED one wins; see
+    /// [`detect`] for why existence alone is not enough.
     pub exe_candidates: &'static [Candidate],
     /// Shell shims: detected only to tell the operator *why* a bare name fails.
     pub shim_candidates: &'static [Candidate],
@@ -61,17 +70,17 @@ pub const HARNESSES: &[Harness] = &[
         id: "opencode",
         name: "opencode",
         profile: "opencode",
+        shipped: Some(r"profiles\opencode.json"),
         exe_candidates: &[
             // Official installer / `~/.local/bin` layout.
             Candidate {
                 base: "USERPROFILE",
                 rel: r".local\bin\opencode.exe",
             },
-            // WinGet link or package tree.
-            Candidate {
-                base: "LOCALAPPDATA",
-                rel: r"Microsoft\WinGet\Links\opencode.exe",
-            },
+            // No WinGet candidate, deliberately. `winget search opencode` returns
+            // only third-party lookalikes (Anomaly.OpenCode, OpenCodex, ...), and
+            // `Microsoft\WinGet\Links\opencode.exe` is a shared, unversioned link
+            // name: one of those packages would be reported as this harness.
             // npm: the shim's target, deliberately not on PATH.
             Candidate {
                 base: "APPDATA",
@@ -88,12 +97,15 @@ pub const HARNESSES: &[Harness] = &[
                 rel: r"npm\opencode.ps1",
             },
         ],
-        install_hint: "the official opencode installer (no winget channel for v2)",
+        install_hint: "the official opencode installer (no official winget package exists)",
     },
     Harness {
         id: "claude",
         name: "claude",
         profile: "claude-code",
+        // Nothing ships one: the policy for it has not been measured, so the
+        // report says "author it" instead of pointing at a file to copy.
+        shipped: None,
         exe_candidates: &[
             Candidate {
                 base: "USERPROFILE",
@@ -103,6 +115,9 @@ pub const HARNESSES: &[Harness] = &[
                 base: "USERPROFILE",
                 rel: r".claude\local\claude.exe",
             },
+            // Anthropic ships Claude Code as `Anthropic.ClaudeCode`, which this
+            // link is. Unlike opencode's, the id is named in the hint below and
+            // the package is the vendor's own.
             Candidate {
                 base: "LOCALAPPDATA",
                 rel: r"Microsoft\WinGet\Links\claude.exe",
@@ -118,7 +133,8 @@ pub const HARNESSES: &[Harness] = &[
                 rel: r"npm\claude.ps1",
             },
         ],
-        install_hint: "the official Claude Code installer or its npm package",
+        install_hint:
+            "the official Claude Code installer, winget `Anthropic.ClaudeCode`, or its npm package",
     },
 ];
 
@@ -137,6 +153,12 @@ pub enum Verdict {
     /// A native executable exists and is visible. `by_name` says whether its
     /// directory is on `PATH`, i.e. whether `-- opencode` can resolve it.
     Runnable { by_name: bool },
+    /// The harness's profile cannot be loaded (absent, unparsable, or a broken
+    /// `extends` parent), so no grant question can be answered. `detect` never
+    /// returns this: it is a property of the profile store, decided in
+    /// [`reports`]. Separate from `NotGranted` on purpose - that verdict asserts
+    /// a grant gap, and a machine with no profile store has not got one.
+    ProfileUnusable,
 }
 
 impl Verdict {
@@ -178,14 +200,23 @@ impl HostProbe for RealHost {
     }
 }
 
+/// Why a harness's profile cannot be used. The two causes need different
+/// instructions, and the loader's message alone cannot separate them: a store
+/// that holds no `<name>.json` is `Missing`, anything else (unparsable file,
+/// unloadable `extends` parent, missing `$JAVA_HOME`) is `Broken`.
+enum ProfileFault {
+    Missing,
+    Broken(String),
+}
+
 /// The profile's filesystem slice, as the detector consumes it. A profile that
-/// cannot be loaded is not fatal here: the report says so and the grant check
-/// fails closed (empty grant list).
+/// cannot be loaded is not fatal here: the report says why and skips the grant
+/// question entirely.
 struct Grants {
     allow: Vec<PathBuf>,
     read_only: Vec<PathBuf>,
     deny: Vec<PathBuf>,
-    profile_error: Option<String>,
+    fault: Option<ProfileFault>,
 }
 
 fn grants_for(profile: &str, cwd: &Path) -> Grants {
@@ -194,13 +225,20 @@ fn grants_for(profile: &str, cwd: &Path) -> Grants {
             allow: resolved.filesystem.allow,
             read_only: resolved.filesystem.read_only,
             deny: resolved.filesystem.deny,
-            profile_error: None,
+            fault: None,
         },
         Err(e) => Grants {
             allow: Vec::new(),
             read_only: Vec::new(),
             deny: Vec::new(),
-            profile_error: Some(e.to_string()),
+            // `profile` is a bare name from the manifest, so the store file is
+            // the only thing that can be missing "by name". Anything else that
+            // fails is a file that exists and cannot be used.
+            fault: Some(if crate::profile::profile_file(profile).is_file() {
+                ProfileFault::Broken(e.to_string())
+            } else {
+                ProfileFault::Missing
+            }),
         },
     }
 }
@@ -221,19 +259,31 @@ impl Report {
     }
 }
 
-/// Detect every curated harness against the profiles it ships with. Read-only
-/// apart from host reads (`RealHost`) and the profile files; no writes, no
-/// network, no launches.
+/// Detect every curated harness against the profiles it ships with.
+///
+/// A profile that cannot be loaded short-circuits the whole detection: the
+/// verdict is `ProfileUnusable`, and the headline carries the cause, because
+/// `--require` prints nothing but the headline.
 pub fn reports(cwd: &Path) -> Vec<Report> {
     let host = RealHost;
     HARNESSES
         .iter()
         .map(|harness| {
             let profile = grants_for(harness.profile, cwd);
+            if let Some(fault) = profile.fault.as_ref() {
+                let (verdict, headline, remedy) = profile_or_install(harness, &host, fault);
+                return Report {
+                    id: harness.id,
+                    name: harness.name,
+                    verdict,
+                    headline,
+                    remedy,
+                };
+            }
             let mut grants = profile.allow.clone();
             grants.extend(profile.read_only.iter().cloned());
             let detection = detect(harness, &host, &grants, &profile.deny);
-            let (headline, remedy) = render(harness, &detection, profile.profile_error.as_deref());
+            let (headline, remedy) = render(harness, &detection);
             Report {
                 id: harness.id,
                 name: harness.name,
@@ -243,6 +293,66 @@ pub fn reports(cwd: &Path) -> Vec<Report> {
             }
         })
         .collect()
+}
+
+/// Which instruction comes first when the profile cannot be used.
+///
+/// A machine that has not installed the harness gets the install hint: telling
+/// it to author a profile for a program that is not there is not an instruction
+/// anyone can act on. Once something is found, the profile is the blocker, and
+/// the grant question cannot be asked at all - which is why detection here runs
+/// with no grants and only its `Absent` answer is used.
+fn profile_or_install(
+    harness: &Harness,
+    host: &dyn HostProbe,
+    fault: &ProfileFault,
+) -> (Verdict, String, Option<String>) {
+    let existence = detect(harness, host, &[], &[]);
+    if matches!(existence.verdict, Verdict::Absent) {
+        let (headline, remedy) = render(harness, &existence);
+        return (Verdict::Absent, headline, remedy);
+    }
+    let (headline, remedy) = unusable_profile(harness, fault);
+    (Verdict::ProfileUnusable, headline, remedy)
+}
+
+/// Say why the profile cannot be used, and what to do about it.
+///
+/// The two causes get different instructions: a missing file is created from the
+/// shipped one when the repository has one, and authored from scratch when it
+/// does not; a file that exists but will not load is fixed, never recreated
+/// blind. Telling an operator to "create" a file that is already there, or to
+/// copy one this build does not ship, are the two misleading instructions this
+/// function exists to avoid.
+fn unusable_profile(harness: &Harness, fault: &ProfileFault) -> (String, Option<String>) {
+    let name = harness.profile;
+    let store = crate::profile::profile_store_dir().display().to_string();
+    let file = crate::profile::profile_file(name).display().to_string();
+    match fault {
+        ProfileFault::Missing => match harness.shipped {
+            Some(rel) => (
+                format!("no profile `{name}` in {store} — copy the shipped `{rel}` there"),
+                None,
+            ),
+            None => (
+                format!("no profile `{name}` in {store} — this build ships none; author it"),
+                Some(format!(
+                    "start from the shipped `profiles\\opencode.json`, grant the harness directory \
+                     in `read_only`, and keep it out of `deny`: `saife run --profile {name}` cannot \
+                     start without the file"
+                )),
+            ),
+        },
+        ProfileFault::Broken(error) => (
+            format!("profile `{name}` could not be loaded: {error}"),
+            Some(match harness.shipped {
+                Some(rel) => format!("fix `{file}`, or delete it and copy the shipped `{rel}` there"),
+                None => format!(
+                    "fix `{file}`: make it valid JSON and check that every `extends` parent exists"
+                ),
+            }),
+        ),
+    }
 }
 
 /// `--require`: a named harness must be runnable, or the command fails. Unknown
@@ -270,31 +380,51 @@ pub fn require(reports: &[Report], required: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The pure detector. The first existing native executable wins; a shim is only
-/// reported when no executable exists.
+/// The pure detector.
+///
+/// Every existing native executable is considered, not just the first: a machine
+/// can carry two installs (an old one the profile denies or cannot see, a new one
+/// it grants), and reporting the first as the state of the harness sent the
+/// operator to fix a path that a working install already satisfied. The first
+/// *granted* candidate wins; when none is granted, the first existing one is
+/// diagnosed, because that is the one a bare name is most likely to resolve to.
 pub fn detect(
     harness: &Harness,
     host: &dyn HostProbe,
     grants: &[PathBuf],
     denies: &[PathBuf],
 ) -> Detection {
-    if let Some(exe) = first_file(harness.exe_candidates, host) {
-        let denied = denies.iter().any(|deny| covered(&exe, deny));
-        let granted = grants.iter().any(|grant| covered(&exe, grant));
-        if denied || !granted {
-            return Detection {
-                verdict: Verdict::NotGranted { denied },
-                grant_hint: exe.parent().map(Path::to_path_buf),
-                exe: Some(exe),
-                shim: None,
-            };
-        }
+    let existing = harness
+        .exe_candidates
+        .iter()
+        .filter_map(|candidate| candidate.resolve(host))
+        .filter(|path| host.is_file(path))
+        .collect::<Vec<_>>();
+    let denied = |path: &Path| denies.iter().any(|deny| covered(path, deny));
+    let granted = |path: &Path| grants.iter().any(|grant| covered(path, grant));
+
+    if let Some(exe) = existing
+        .iter()
+        .find(|path| !denied(path) && granted(path))
+        .cloned()
+    {
         let by_name = on_path(&exe, host);
         return Detection {
             verdict: Verdict::Runnable { by_name },
             exe: Some(exe),
             shim: None,
             grant_hint: None,
+        };
+    }
+
+    if let Some(exe) = existing.first().cloned() {
+        return Detection {
+            verdict: Verdict::NotGranted {
+                denied: denied(&exe),
+            },
+            grant_hint: exe.parent().map(Path::to_path_buf),
+            exe: Some(exe),
+            shim: None,
         };
     }
 
@@ -363,14 +493,21 @@ fn on_path(exe: &Path, host: &dyn HostProbe) -> bool {
     let dir = path_key(&dir.to_string_lossy());
     std::env::split_paths(&path)
         .filter(|entry| !entry.as_os_str().is_empty())
-        .any(|entry| path_key(&entry.to_string_lossy()) == dir)
+        .any(|entry| path_entry_key(entry.as_os_str()) == dir)
 }
 
-fn render(
-    harness: &Harness,
-    detection: &Detection,
-    profile_error: Option<&str>,
-) -> (String, Option<String>) {
+/// A `PATH` entry's comparison key.
+///
+/// A quoted entry is legal (`"C:\Program Files\x"`) and the loader strips the
+/// quotes before it searches, so this comparison must strip them too — else the
+/// executable's own directory reads as "not on PATH" and the report sends the
+/// operator to add a directory that is already there.
+fn path_entry_key(entry: &std::ffi::OsStr) -> String {
+    let raw = entry.to_string_lossy();
+    path_key(raw.trim_matches('"'))
+}
+
+fn render(harness: &Harness, detection: &Detection) -> (String, Option<String>) {
     let exe = detection.exe.as_deref().map(display);
     let shim = detection.shim.as_deref().map(display);
     let hint = detection.grant_hint.as_deref().map(display);
@@ -405,7 +542,7 @@ fn render(
                 exe.as_deref().unwrap_or("the installed executable")
             );
             let remedy = match hint.as_deref() {
-                Some(dir) => grant_remedy(harness, dir, profile_error),
+                Some(dir) => grant_remedy(harness, dir),
                 None => format!(
                     "add a read-only grant for the harness directory to profile `{}`",
                     harness.profile
@@ -426,7 +563,7 @@ fn render(
                 match hint.as_deref() {
                     Some(dir) => format!(
                         "{} Then run `cmd /c \"{shim}\"` (or install the official build)",
-                        grant_remedy(harness, dir, profile_error)
+                        grant_remedy(harness, dir)
                     ),
                     None => format!("install the official build, or run `cmd /c \"{shim}\"`"),
                 }
@@ -437,24 +574,31 @@ fn render(
             "not detected".to_string(),
             Some(format!("install: {}", harness.install_hint)),
         ),
+        // `reports` answers this verdict before any detection runs, so `render`
+        // never sees it. The arm exists so the match stays total, and its text is
+        // still true if that ever changes.
+        Verdict::ProfileUnusable => (
+            format!(
+                "profile `{}` cannot be loaded — see the profile store",
+                harness.profile
+            ),
+            None,
+        ),
     }
 }
 
-fn grant_remedy(harness: &Harness, dir: &str, profile_error: Option<&str>) -> String {
+/// The one grant instruction, shared by the not-granted and the shim case.
+///
+/// A profile that cannot be loaded never reaches here: `reports` answers
+/// `ProfileUnusable` before any grant question is asked, which is why there is no
+/// "create the profile instead" variant any more.
+fn grant_remedy(harness: &Harness, dir: &str) -> String {
     // The snippet is JSON: a Windows path's backslashes must be doubled there.
     let json = dir.replace('\\', "\\\\");
-    if let Some(error) = profile_error {
-        format!(
-            "profile `{}` could not be loaded ({error}); create it with `\"read_only\": [\"{json}\"]`, \
-             or pass `--allow \"{dir}\":read`",
-            harness.profile
-        )
-    } else {
-        format!(
-            "add `\"read_only\": [\"{json}\"]` to profile `{}`, or pass `--allow \"{dir}\":read`",
-            harness.profile
-        )
-    }
+    format!(
+        "add `\"read_only\": [\"{json}\"]` to profile `{}`, or pass `--allow \"{dir}\":read`",
+        harness.profile
+    )
 }
 
 fn display(path: &Path) -> String {
@@ -522,7 +666,7 @@ mod tests {
         let host = FakeHost::default();
         let detection = detect_with(&host, &[], &[]);
         assert_eq!(detection.verdict, Verdict::Absent);
-        let (headline, remedy) = render(opencode(), &detection, None);
+        let (headline, remedy) = render(opencode(), &detection);
         assert!(headline.contains("not detected"), "{headline}");
         assert!(
             remedy.unwrap().contains("install:"),
@@ -535,7 +679,7 @@ mod tests {
         let host = native_host(BIN);
         let detection = detect_with(&host, &[HOME], &[]);
         assert_eq!(detection.verdict, Verdict::Runnable { by_name: true });
-        let (headline, remedy) = render(opencode(), &detection, None);
+        let (headline, remedy) = render(opencode(), &detection);
         assert!(headline.contains("bare name resolves"), "{headline}");
         assert!(remedy.is_none(), "nothing needs fixing");
     }
@@ -547,7 +691,7 @@ mod tests {
         let host = native_host(r"C:\Windows\System32");
         let detection = detect_with(&host, &[HOME], &[]);
         assert_eq!(detection.verdict, Verdict::Runnable { by_name: false });
-        let (headline, remedy) = render(opencode(), &detection, None);
+        let (headline, remedy) = render(opencode(), &detection);
         assert!(headline.contains("directory is not on PATH"), "{headline}");
         assert!(remedy.unwrap().contains("0x80070002"));
     }
@@ -594,7 +738,7 @@ mod tests {
         let host = native_host(BIN);
         let detection = detect_with(&host, &[], &[]);
         assert_eq!(detection.verdict, Verdict::NotGranted { denied: false });
-        let (headline, remedy) = render(opencode(), &detection, None);
+        let (headline, remedy) = render(opencode(), &detection);
         assert!(headline.contains("does not grant it"), "{headline}");
         let remedy = remedy.unwrap();
         assert!(remedy.contains("read_only"), "{remedy}");
@@ -606,7 +750,7 @@ mod tests {
         let host = native_host(BIN);
         let detection = detect_with(&host, &[HOME], &[BIN]);
         assert_eq!(detection.verdict, Verdict::NotGranted { denied: true });
-        let (headline, _) = render(opencode(), &detection, None);
+        let (headline, _) = render(opencode(), &detection);
         assert!(headline.contains("denies it"), "{headline}");
     }
 
@@ -615,7 +759,7 @@ mod tests {
         let host = shim_host();
         let detection = detect_with(&host, &[NPM_ROOT], &[]);
         assert_eq!(detection.verdict, Verdict::ShimOnly { visible: true });
-        let (headline, remedy) = render(opencode(), &detection, None);
+        let (headline, remedy) = render(opencode(), &detection);
         assert!(headline.contains("not a PE image"), "{headline}");
         assert!(remedy.unwrap().contains("cmd /c"));
     }
@@ -625,7 +769,7 @@ mod tests {
         let host = shim_host();
         let detection = detect_with(&host, &[], &[]);
         assert_eq!(detection.verdict, Verdict::ShimOnly { visible: false });
-        let (_, remedy) = render(opencode(), &detection, None);
+        let (_, remedy) = render(opencode(), &detection);
         let remedy = remedy.unwrap();
         assert!(remedy.contains("read_only"), "{remedy}");
         assert!(remedy.contains("cmd /c"), "{remedy}");
@@ -718,5 +862,158 @@ mod tests {
         let reports = [report("opencode", Verdict::Runnable { by_name: true })];
         let error = require(&reports, &["opencod".to_string()]).unwrap_err();
         assert!(error.to_string().contains("unknown harness"), "{error}");
+    }
+
+    /// A machine can carry two installs. The denied one must not mask the
+    /// granted one: before this, the first existing candidate decided the verdict
+    /// and a working install was reported as a grant gap.
+    #[test]
+    fn the_first_granted_candidate_wins_over_a_denied_one() {
+        let nested = PathBuf::from(APPDATA)
+            .join("npm")
+            .join("node_modules")
+            .join("@opencode")
+            .join("cli")
+            .join("bin")
+            .join("opencode.exe");
+        let mut host = FakeHost::default();
+        host.vars.insert("USERPROFILE".into(), PathBuf::from(HOME));
+        host.vars.insert("APPDATA".into(), PathBuf::from(APPDATA));
+        host.vars
+            .insert("PATH".into(), PathBuf::from(r"C:\Windows"));
+        host.files.insert(PathBuf::from(EXE));
+        host.files.insert(nested.clone());
+
+        let detection = detect_with(&host, &[NPM_ROOT], &[BIN]);
+        assert_eq!(
+            detection.verdict,
+            Verdict::Runnable { by_name: false },
+            "the granted install is the answer, even when an earlier one is denied"
+        );
+        assert_eq!(detection.exe.as_deref(), Some(nested.as_path()));
+
+        // With neither granted, the first existing one is still the diagnosis.
+        let detection = detect_with(&host, &[], &[]);
+        assert_eq!(detection.verdict, Verdict::NotGranted { denied: false });
+        assert_eq!(detection.exe.as_deref(), Some(Path::new(EXE)));
+    }
+
+    /// Windows strips one pair of quotes from a `PATH` entry before it searches,
+    /// so the report must strip them too.
+    #[test]
+    fn a_quoted_path_entry_still_matches() {
+        let mut host = native_host(r"C:\Windows");
+        host.vars.insert(
+            "PATH".into(),
+            PathBuf::from(format!(r#""C:\Windows";"{BIN}""#)),
+        );
+        let detection = detect_with(&host, &[HOME], &[]);
+        assert_eq!(detection.verdict, Verdict::Runnable { by_name: true });
+    }
+
+    /// The verdict a fresh machine hits: no profile store at all. It must not
+    /// claim a grant gap, and it must say what to copy.
+    #[test]
+    fn a_missing_profile_is_its_own_verdict_and_not_a_grant_gap() {
+        assert!(!Verdict::ProfileUnusable.is_runnable());
+        let (headline, remedy) = unusable_profile(opencode(), &ProfileFault::Missing);
+        assert!(headline.contains("no profile `opencode`"), "{headline}");
+        assert!(
+            headline.contains(r"profiles\opencode.json"),
+            "a shipped profile must be named for copying: {headline}"
+        );
+        assert!(
+            !headline.contains("grant") && remedy.is_none(),
+            "a missing profile is not a grant gap: {headline}"
+        );
+    }
+
+    /// `claude-code` ships no profile, so the report must say "author it" instead
+    /// of pointing at a file this build does not have.
+    #[test]
+    fn a_harness_without_a_shipped_profile_says_to_author_one() {
+        let claude = HARNESSES
+            .iter()
+            .find(|harness| harness.id == "claude")
+            .expect("the manifest carries claude");
+        let (headline, remedy) = unusable_profile(claude, &ProfileFault::Missing);
+        assert!(headline.contains("ships none"), "{headline}");
+        let remedy = remedy.expect("authoring a policy needs a starting point");
+        assert!(
+            remedy.contains("opencode"),
+            "names a starting point: {remedy}"
+        );
+        assert!(
+            !remedy.contains(r"claude-code.json` there"),
+            "must not tell the operator to copy a profile that is not shipped: {remedy}"
+        );
+    }
+
+    /// A profile that exists but will not load is repaired, never recreated: the
+    /// file may carry grants the operator cannot reconstruct.
+    #[test]
+    fn a_broken_profile_names_the_error_and_the_file_to_fix() {
+        let (headline, remedy) =
+            unusable_profile(opencode(), &ProfileFault::Broken("parse profile x".into()));
+        assert!(headline.contains("could not be loaded"), "{headline}");
+        assert!(
+            headline.contains("parse profile x"),
+            "carries the cause: {headline}"
+        );
+        let remedy = remedy.expect("a broken file needs an instruction");
+        assert!(remedy.contains("fix"), "{remedy}");
+        assert!(remedy.contains("opencode.json"), "{remedy}");
+        assert!(!remedy.starts_with("create"), "{remedy}");
+    }
+
+    /// `--require` prints the headline only, so the cause has to be in it.
+    #[test]
+    fn require_carries_the_profile_cause_into_the_failure() {
+        let reports = [Report {
+            id: "opencode",
+            name: "opencode",
+            verdict: Verdict::ProfileUnusable,
+            headline: "no profile `opencode` in C:\\store".to_string(),
+            remedy: None,
+        }];
+        let error = require(&reports, &["opencode".to_string()]).unwrap_err();
+        assert!(
+            error.to_string().contains("no profile `opencode`"),
+            "{error}"
+        );
+    }
+
+    /// Nothing installed: install first. The profile matters only once there is
+    /// something to launch.
+    #[test]
+    fn a_fault_does_not_hide_the_install_hint_on_an_empty_machine() {
+        let empty = FakeHost::default();
+        let (verdict, headline, _) = profile_or_install(opencode(), &empty, &ProfileFault::Missing);
+        assert_eq!(verdict, Verdict::Absent);
+        assert!(headline.contains("not detected"), "{headline}");
+
+        let installed = native_host(BIN);
+        let (verdict, headline, _) =
+            profile_or_install(opencode(), &installed, &ProfileFault::Missing);
+        assert_eq!(verdict, Verdict::ProfileUnusable);
+        assert!(headline.contains("no profile"), "{headline}");
+    }
+
+    /// A `shipped` path that does not exist would tell the operator to copy a file
+    /// this build has not got.
+    #[test]
+    fn every_shipped_profile_path_exists_in_the_repository() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for harness in HARNESSES {
+            if let Some(rel) = harness.shipped {
+                let path = root.join(rel);
+                assert!(
+                    path.is_file(),
+                    "{} ships `{rel}`, which is not there ({})",
+                    harness.id,
+                    path.display()
+                );
+            }
+        }
     }
 }

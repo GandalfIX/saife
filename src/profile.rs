@@ -1582,6 +1582,24 @@ fn dedupe_vec(items: Vec<String>) -> Vec<String> {
         .fold(Vec::new(), |acc, item| dedupe_concat(acc, vec![item]))
 }
 
+/// The user-global profile store: `%USERPROFILE%\.saife\profiles`.
+///
+/// One definition, because the harness report tells the operator where to put a
+/// profile and must not drift from where the loader looks.
+pub(crate) fn profile_store_dir() -> PathBuf {
+    let userprofile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    userprofile.join(".saife").join("profiles")
+}
+
+/// Where a bare profile name resolves to, whether or not the file exists. The
+/// caller needs the path in both cases: to read it, or to report that it is
+/// missing while naming the exact file to create.
+pub(crate) fn profile_file(name: &str) -> PathBuf {
+    profile_store_dir().join(format!("{name}.json"))
+}
+
 /// Resolve a profile name to a file path.
 /// - `--profile claude-code` -> %USERPROFILE%\.saife\profiles\claude-code.json
 /// - `--profile ./relative/path.json` -> resolved against cwd
@@ -1610,11 +1628,8 @@ fn resolve_profile_path(name: &str, cwd: &Path) -> Result<PathBuf> {
         return Ok(p.to_path_buf());
     }
     // Bare name: look in %USERPROFILE%\.saife\profiles\<name>.json
-    let userprofile = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let dir = userprofile.join(".saife").join("profiles");
-    let candidate = dir.join(format!("{name}.json"));
+    let dir = profile_store_dir();
+    let candidate = profile_file(name);
     // A bare name is a NAME, not a path: resolving it to a file that is not there and
     // letting the read fail produces the OS's own wording ("Das System kann die
     // angegebene Datei nicht finden"), which says nothing about which profile was
