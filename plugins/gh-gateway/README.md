@@ -52,11 +52,21 @@ and refuses to serve with `gh_executable_not_found` when nothing resolves,
 instead of spawning a bare name a file in the plugin directory could shadow.
 
 The policy file is read at session start from `%USERPROFILE%\.saife\gh-gateway.json`
-(override with the manifest's `config.policy_file`). **That path and no other** —
-a copy sitting inside the plugin directory is never read, and the sidecar's
-startup line names the file it did read. Unknown keys are refused, like the
-manifest's `deny_unknown_fields`, so a typo (`aegs` for `args`) is an error
-rather than a setting that silently does nothing.
+— the manifest's `config.policy_file` names it, and
+`--plugin-config gh-gateway.policy_file=<another>` picks a different one for one
+session. **The named file and no other**: a copy sitting inside the plugin
+directory is never read, and the sidecar's startup line names the file it did
+read. Unknown keys are refused, like the manifest's `deny_unknown_fields`, so a
+typo (`aegs` for `args`) is an error rather than a setting that silently does
+nothing.
+
+A session picks its policy on the command line, so one install serves several
+repositories (see *One plugin, two sessions* below):
+
+```powershell
+saife run --plugin gh-gateway -- <workload>
+saife run --plugin gh-gateway --plugin-config gh-gateway.policy_file=%USERPROFILE%\.saife\gh-acme.json -- <workload>
+```
 
 A policy that yields no usable verb — missing file, bad JSON, one invalid entry —
 **refuses the session**: the plugin never becomes healthy, `saife run` exits with
@@ -94,6 +104,7 @@ stored token.
 {
   "verbs": ["pr list", "pr view", "issue list", "api"],
   "repos": ["acme/app"],
+  "credential": "GITHUB_TOKEN",
   "workspace": "%USERPROFILE%\\projekte\\acme-app",
   "max_output_mb": 8,
   "timeout_s": 120,
@@ -106,6 +117,7 @@ stored token.
 |---|---|
 | `verbs` | The complete set of allowed subcommand paths, e.g. `"pr list"`. One to three lowercase words. A call names one exactly; there is no prefix match and no `"*"`. |
 | `repos` | Allow-list of `owner/name`. When non-empty, every call must name one of these, and `--repo`/`-R`/`--repo=…` in `args` is refused so a call cannot move to another repository. |
+| `credential` | The secret NAME this policy uses, up to 64 uppercase letters, digits and `_`. Absent means `GITHUB_TOKEN`. Resolved as `SIDECAR_SECRET_<NAME>`, then `saife/<plugin>/<NAME>` in Credential Manager. |
 | `workspace` | Working directory for `gh`. Paths the child is given resolve here. Missing directory means the plugin directory, with a warning. |
 | `max_output_mb` | Cap on stdout, 1–64, default 8. The child is **killed** at the cap; the cap bounds the sidecar's memory, not just the reply. |
 | `timeout_s` | Per-call budget, 1–600, default 120. |
@@ -259,8 +271,9 @@ scoped to that one repository, and the policy file stays a mistake filter.
   git over the facade, or a separate `git` sidecar.
 * **No interactive verbs.** `GH_PROMPT_DISABLED=1`: `gh auth login` and anything
   that wants a terminal fails fast instead of hanging a call.
-* **One token per session.** Two repositories with different tokens need two
-  plugin instances (two mounts), not one policy.
+* **One credential per session.** A policy names one secret (`credential`), so a
+  session holds one token. Two repositories that need two tokens is two
+  sessions — the same plugin, two policy files, two `--plugin-config` values.
 * **No `*` verb.** A wildcard would be login-shell equivalence for the token.
 
 ## Verify it in three steps
