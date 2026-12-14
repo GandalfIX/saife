@@ -425,14 +425,22 @@ and that verdict is the one that counts. **On an unsupported host, use
 | line reads | meaning |
 |---|---|
 | `runnable — … (bare name resolves)` | the executable is visible and its directory is on `PATH`; `-- opencode` works |
-| `runnable by path only — … (its directory is not on PATH)` | the executable is visible, but a bare name will not resolve; use the absolute path (the next line names it) |
+| `runnable by path only — … (its directory is not on PATH)` | the executable is visible, but a bare name will not resolve; use the absolute path, which the line already shows |
 | `shim only — … is a shell shim, not a PE image` | an npm `.cmd`/`.ps1` was found; saife starts a PE image with no shell, so install the native build or run `cmd /c "<shim>"` |
-| `installed — … but the profile does not grant it` | add a read-only grant for the named directory (or pass `--allow <dir>:read`) |
+| `installed — … but the profile does not grant it` | add a read-only grant for the named directory (or pass `--allow <dir>:read` to the run) |
+| `no profile <name> in …` | the profile store holds no file for that harness. `opencode` ships one — copy `profiles\opencode.json` there; `claude-code` ships none, so author it |
+| `profile <name> could not be loaded: …` | the file is there and the loader refused it; the cause is in the line. Fix it or replace it — recreating a working file discards the grants it carries |
 | `not detected` | nothing was found; the line names the official channel |
 
 `--require <id>` (repeatable; ids `opencode` and `claude`) makes `setup` exit nonzero after
 the report when a named harness is not runnable — useful for unattended setup and CI. The
 check is read-only: it installs nothing, touches no network, and starts no workload.
+
+Two things the report does **not** know. It reads the resolved profile, so a grant passed per
+invocation (`--allow`, `--allow-cwd`) is invisible to it: a session started with the right
+`--allow` can work while the report still says the harness is not granted. And `--require claude`
+cannot pass on a fresh machine, because this build ships no `claude-code` profile — the report
+tells you to author one before it can be granted.
 
 ## `install.ps1` fails with "An Application Control policy has blocked this file"
 

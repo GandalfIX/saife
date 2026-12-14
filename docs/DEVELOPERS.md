@@ -48,6 +48,7 @@ The tool is bin-only: there is no library target, so every test run is
 | `src/runner/` | the build runner: request validation and path checks (`mod`), Engine API client and slot lifecycle (`docker`), the facade control surface (`server`), copy in/out (`sync`), the build state machine (`builds`) |
 | `src/sandbox/` | AppContainer specifics: `appcontainer`, `allowlist`, `spawn`, `dacl_journal`, `job` |
 | `src/profile.rs` | profile schema, load, merge, resolve; the `network` / `limits` slices and `Limits::session_budget()` |
+| `src/harnesses.rs` | curated agent harnesses: install locations, launch-readiness verdicts, the `--require` gate |
 | `src/setup.rs`, `security_groups.rs`, `signing.rs` | setup checks + elevation probe, group expansion, Ed25519 signing |
 | `src/bin/saife-launch.rs` | wrapper launcher: env, probe, child spawn, exit code |
 | `tests/run-tests.ps1` | the integration suite (93 scenarios), `-Backend` switch |
