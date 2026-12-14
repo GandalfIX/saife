@@ -201,7 +201,23 @@ yet (nothing outside `src/runner/` calls `runner::server::spawn` or
 `DockerBuilds`). When it lands, the choice between "no listener" and "a listener
 with an empty allow-list" belongs to that task, not to a profile.
 
-## `opencode.json` — see the user guide
+## `ui.clipboard` - what the workload may do with the clipboard
+
+```json
+{ "ui": { "clipboard": "write" } }
+```
+
+`none` (the default, and what a profile written before the section gets) denies
+both directions. `write` lets the workload replace the clipboard - the half a TUI
+needs for its own copy action, and what the shipped `opencode.json` asks for.
+`read`/`all` are accepted by the schema and **refused at session start** by the
+`mxc` backend: with the job-object restriction lifted, the container token still
+cannot open clipboard data (`GetClipboardData` → `ERROR_INVALID_HANDLE 6`), so
+the grant would do nothing. `--clipboard <none|read|write|all>` overrides the
+file for one run. The terminal's own selection/copy always works — it happens
+outside the session.
+
+## `opencode.json` - see the user guide
 
 `opencode` has its own section in `docs/USER-GUIDE.md` (interactive tools); its
 profile additionally grants the three AppData state directories, the WinGet tree

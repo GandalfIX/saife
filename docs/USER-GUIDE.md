@@ -182,6 +182,17 @@ outside the sandbox:
 saife run --profile opencode --allow-cwd -- opencode
 ```
 
+**The clipboard is a grant, not a given.** By default the workload cannot touch
+it. A TUI can still *say* it copied — opencode v2 does, because its copy action
+counts "the sequence was emitted" as success — while the write actually fails
+with `ERROR_ACCESS_DENIED`; the text never reaches your clipboard. Run with
+`--clipboard write` (the shipped `opencode` profile already carries
+`ui.clipboard: "write"`) to let it copy out. The terminal's own
+selection/`Ctrl+Shift+C` always works, because the terminal is outside the
+session. Reading the clipboard *inside* a `mxc` session is not available at all:
+`--clipboard read`/`all` are refused at session start, naming the measurement,
+rather than accepted as a grant that does nothing.
+
 Start it **at the project's git root** — the directory `git rev-parse
 --show-toplevel` prints. opencode resolves its project from the repository, and
 from a subdirectory it reads the parent's `.git` and `.opencode`, which the
@@ -427,6 +438,9 @@ A profile is a JSON file in `%USERPROFILE%\.saife\profiles\<name>.json`:
   "limits": {
     "promptTimeoutSecs": 60,
     "workloadTimeoutSecs": 3600
+  },
+  "ui": {
+    "clipboard": "write"
   }
 }
 ```
@@ -437,6 +451,16 @@ session-deadline terms `promptTimeoutSecs` / `workloadTimeoutSecs`, which live i
 their own top-level `limits` section. That section is new: the same two keys
 under `network` are now **refused** (the error names `limits`), so a profile
 written before it has to move them.
+
+`ui.clipboard` is what the workload may do with the Windows clipboard: `none`
+(the default, and what a profile written before the section gets) denies both
+directions, `write` lets it replace the clipboard — the half an interactive tool
+needs for its own copy action — and `read`/`all` would add reading. Only `none`
+and `write` are enforced: the `mxc` backend refuses a read grant at session start
+with the measurement, because the container's token cannot open clipboard data at
+all (`GetClipboardData` → `ERROR_INVALID_HANDLE 6`, even with the job-object
+restriction lifted), so the grant would be a promise it cannot keep.
+`--clipboard <none|read|write|all>` overrides the file for one run.
 
 Paths may use `$CWD`, `$HOME`, `$USERPROFILE`, `$TEMP`, `$LOCALAPPDATA`,
 `$APPDATA`, `$JAVA_HOME` and `$SID` — a closed set, listed by the error if you use

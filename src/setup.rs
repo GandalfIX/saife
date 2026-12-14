@@ -174,6 +174,9 @@ fn mxc_tier_line() -> String {
             allow_host_loopback: false,
             timeout_ms: None,
             stdio: mxc::StdioSelection::Capture,
+            // The tier probe asks the container to launch; it does not need the
+            // clipboard, so it stays at the default-deny.
+            clipboard: crate::cli::ClipboardPolicy::None,
         };
         let request = match mxc::build_request(&input, &launcher) {
             Ok(request) => request,

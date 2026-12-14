@@ -35,6 +35,7 @@ impl ContainmentBackend for MxcBackend {
             req.allow_host_loopback,
             req.allow_lan,
             req.no_capabilities,
+            req.clipboard,
             req.cmd,
         )
     }
@@ -100,6 +101,31 @@ pub(crate) fn mxc_unavailable_line(argv: &[String]) -> String {
     )
 }
 
+/// Why the `mxc` backend cannot honour a clipboard **read** grant, or `None`
+/// when the posture is enforceable.
+///
+/// Measured 2026-12-14, container with `--clipboard all` (so the job object's
+/// `JOB_OBJECT_UILIMIT_*` mask is empty): `SetClipboardData` succeeds (the value
+/// lands on the host clipboard, visible to the host) but `GetClipboardData`
+/// fails with `ERROR_INVALID_HANDLE (6)`, both for data the container itself
+/// wrote and for data the host wrote. The restriction is the container token's
+/// access to the clipboard's memory, not the job UI limits - which is why it
+/// still failed with `read` too. Refusing by name beats shipping a grant that
+/// does nothing: "copy out of the session" (`write`) is the half that works.
+pub(crate) fn clipboard_unsupported(policy: cli::ClipboardPolicy) -> Option<&'static str> {
+    matches!(
+        policy,
+        cli::ClipboardPolicy::Read | cli::ClipboardPolicy::All
+    )
+    .then_some(
+        "the clipboard read grant (--clipboard read|all, profile ui.clipboard read|all) cannot \
+         be honoured: the container's token cannot open clipboard data (GetClipboardData -> \
+         ERROR_INVALID_HANDLE 6, measured with the job-object restriction lifted), so it is \
+         refused rather than shipped as a grant that does nothing. Use --clipboard write to \
+         copy OUT of the session, or --clipboard none.",
+    )
+}
+
 /// Run one session through the MXC `processcontainer` backend (P3.0).
 ///
 /// Same resolved inputs as the AppContainer path, on the parts MXC can express,
@@ -161,6 +187,8 @@ fn run_mxc_session(
     allow_lan: bool,
     // `--no-capabilities`: publish no oracle mount for this session.
     no_capabilities: bool,
+    // The resolved clipboard posture (`--clipboard` over `ui.clipboard`).
+    clipboard: cli::ClipboardPolicy,
     cmd: &[String],
 ) -> Result<i32> {
     // Decision 7: `--print-sid` yields the id and returns, exactly as the
@@ -171,6 +199,13 @@ fn run_mxc_session(
     }
     if cmd.is_empty() {
         return Ok(0);
+    }
+    // The clipboard read half is not enforceable on this backend (see
+    // `clipboard_unsupported`); refuse before anything is spawned, like every
+    // other pre-flight refusal.
+    if let Some(why) = clipboard_unsupported(clipboard) {
+        eprintln!("[saife] mxc: {why}");
+        return Ok(2);
     }
 
     // (2) D1's wrapper. The container runs `saife-launch.exe`, and that wrapper is
@@ -250,6 +285,10 @@ fn run_mxc_session(
         // The egress posture the listener enforces, recorded before the child
         // exists like every other fact on this leaf.
         .with_network(net_cfg)
+        // The clipboard posture the request was built from (the same value the
+        // launch carries), so the leaf answers "could this session read my
+        // clipboard?" without the command line it was started with.
+        .with_clipboard(clipboard.as_str())
         // The credential posture this session launches with, resolved through
         // the same `effective_denies` the filesystem policy used - so the leaf
         // cannot describe an exposure the launch does not have.
@@ -488,6 +527,9 @@ fn run_mxc_session(
         } else {
             net::mxc::StdioSelection::Capture
         },
+        // The resolved posture (CLI over profile). `none` keeps the container's
+        // default-deny job-object UI limits; `write` is what a TUI's copy needs.
+        clipboard,
     };
     // Decision 3: the deadline is the RESOLVED profile's `limits`, never the
     // defaults, and never the network slice's (which no longer carries the terms).
@@ -653,7 +695,9 @@ fn run_mxc_session(
 /// whole record, and no refusal leaf is added — a refusal leaf would claim a gate
 /// ran when none did.
 #[cfg(feature = "mxc-backend")]
-pub(crate) fn refusal_for(err: &net::mxc::MxcError) -> Option<audit::session_start::TierRefusal<'static>> {
+pub(crate) fn refusal_for(
+    err: &net::mxc::MxcError,
+) -> Option<audit::session_start::TierRefusal<'static>> {
     use audit::session_start::TierRefusal;
     use net::mxc::{MxcError, REQUIRED_TIER};
     match err {
@@ -688,7 +732,9 @@ pub(crate) fn refusal_for(err: &net::mxc::MxcError) -> Option<audit::session_sta
 /// probe of the exact request named something else (or nothing at all, which is
 /// refused rather than waved through — see [`net::mxc::verify_tier`]).
 #[cfg(feature = "mxc-backend")]
-pub(crate) fn pre_launch_tier_refusal(probed: &net::mxc::TierRecord) -> Option<net::mxc::TierMismatch> {
+pub(crate) fn pre_launch_tier_refusal(
+    probed: &net::mxc::TierRecord,
+) -> Option<net::mxc::TierMismatch> {
     net::mxc::verify_tier(
         probed,
         net::mxc::TierExpectation::Exactly(net::mxc::REQUIRED_TIER),
@@ -761,7 +807,6 @@ pub(crate) fn emit_child_output(outcome: &net::mxc::SessionOutcome) {
     let _ = err.flush();
 }
 
-
 #[cfg(all(test, feature = "mxc-backend"))]
 mod hint_tests {
     use super::mxc_unavailable_line;
@@ -773,12 +818,51 @@ mod hint_tests {
     /// proves the assembled line is what the doc claims it is.
     #[test]
     fn the_unavailable_tier_line_is_prefix_plus_the_operators_own_command() {
-        let argv = ["saife", "run", "--allow-cwd", "--", "cmd", "/c", "echo", "ok"]
-            .iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let argv = [
+            "saife",
+            "run",
+            "--allow-cwd",
+            "--",
+            "cmd",
+            "/c",
+            "echo",
+            "ok",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
         assert_eq!(
             mxc_unavailable_line(&argv),
             "[saife] the MXC containment tier did not run on this host - retry with: \
 saife run --backend appcontainer --allow-cwd -- cmd /c echo ok"
         );
+    }
+}
+
+#[cfg(all(test, feature = "mxc-backend"))]
+mod clipboard_tests {
+    use super::clipboard_unsupported;
+    use crate::cli::ClipboardPolicy;
+
+    /// `write` (and `none`) are enforceable; a read grant is refused by NAME -
+    /// a capability that silently does nothing is the failure mode this project
+    /// exists to prevent. The refusal must name the reason and the remedy, not
+    /// just say "unsupported".
+    #[test]
+    fn read_grants_are_refused_and_write_grants_are_not() {
+        assert!(clipboard_unsupported(ClipboardPolicy::None).is_none());
+        assert!(clipboard_unsupported(ClipboardPolicy::Write).is_none());
+
+        for policy in [ClipboardPolicy::Read, ClipboardPolicy::All] {
+            let why = clipboard_unsupported(policy).expect("a read grant must be refused");
+            assert!(
+                why.contains("ERROR_INVALID_HANDLE 6"),
+                "the refusal names the measured failure: {why}"
+            );
+            assert!(
+                why.contains("--clipboard write") && why.contains("--clipboard none"),
+                "the refusal names the remedy: {why}"
+            );
+        }
     }
 }

@@ -308,6 +308,12 @@ pub struct SessionStartFacts {
     /// the profile file it was launched from, and `saife ps --json` is one of
     /// those readers.
     network: Option<NetworkFacts>,
+    /// The clipboard posture this session was launched with, when the caller
+    /// resolved one: `none`/`read`/`write`/`all`
+    /// ([`crate::cli::ClipboardPolicy::as_str`]). `None` means "not recorded"
+    /// (the AppContainer path, which has no UI-limit plumbing to state), keeping
+    /// it distinguishable from the `none` a default `mxc` launch records.
+    clipboard: Option<&'static str>,
 }
 
 /// The egress posture, as the leaf states it: the mode's name and, in
@@ -344,6 +350,7 @@ impl SessionStartFacts {
             exposed_credentials: Vec::new(),
             policy: None,
             network: None,
+            clipboard: None,
         }
     }
 
@@ -370,6 +377,14 @@ impl SessionStartFacts {
     #[cfg_attr(not(feature = "mxc-backend"), allow(dead_code))]
     pub fn with_filesystem(mut self, filesystem: FilesystemFacts) -> Self {
         self.filesystem = Some(filesystem);
+        self
+    }
+
+    /// Record the clipboard posture the session was launched with (the value the
+    /// `mxc` request was built from, not a re-derivation).
+    #[cfg_attr(not(feature = "mxc-backend"), allow(dead_code))]
+    pub fn with_clipboard(mut self, posture: &'static str) -> Self {
+        self.clipboard = Some(posture);
         self
     }
 
@@ -734,6 +749,11 @@ fn write_leaf(
         e.insert("net_posture".into(), json!(net.posture));
         e.insert("net_allow".into(), json!(net.allow));
     }
+    // The clipboard posture, same convention: only the backend that can state it
+    // records it, so "not recorded" (AppContainer) and "none" stay apart.
+    if let Some(clipboard) = facts.clipboard {
+        e.insert("ui_clipboard".into(), json!(clipboard));
+    }
     // Exposures and the machine policy are session posture: stderr warns while
     // it runs, and the audit is what proves afterwards that this session could
     // read `~/.kube/config`.
@@ -878,6 +898,47 @@ mod tests {
         let leaves = leaves(&sid);
         cleanup(&sid);
         assert_eq!(leaves[0]["loopback"], json!(LOOPBACK_OPEN_UNSCOPED));
+    }
+
+    /// The clipboard posture is recorded only when the backend can state it: the
+    /// `mxc` path always resolves one (default `none`), the AppContainer path has
+    /// no UI-limit plumbing and therefore omits the key.
+    #[test]
+    fn the_leaf_records_the_clipboard_posture_only_when_it_was_resolved() {
+        let sid = fresh_sid("clipboard-write");
+        {
+            let writer = Arc::new(AuditWriter::open(&sid, false).unwrap());
+            let guard = SessionStart::arm(
+                writer,
+                &sid,
+                "cmd /c echo hi",
+                SessionStartFacts::measured(TierFacts::default(), Some(false))
+                    .with_clipboard("write"),
+            );
+            guard.complete(None).unwrap();
+        }
+        let first = leaves(&sid);
+        cleanup(&sid);
+        assert_eq!(first[0]["ui_clipboard"], json!("write"));
+
+        let sid = fresh_sid("clipboard-absent");
+        {
+            let writer = Arc::new(AuditWriter::open(&sid, false).unwrap());
+            let guard = SessionStart::arm(
+                writer,
+                &sid,
+                "cmd /c echo hi",
+                SessionStartFacts::appcontainer_dacl(true),
+            );
+            guard.complete(None).unwrap();
+        }
+        let later = leaves(&sid);
+        cleanup(&sid);
+        assert!(
+            later[0].get("ui_clipboard").is_none(),
+            "an unrecorded posture must not read as `none`: {:?}",
+            later[0]
+        );
     }
 
     /// The egress posture is a session fact like the filesystem one: a reader

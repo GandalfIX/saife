@@ -10,6 +10,21 @@ minor release may break the profile schema; the error message names the fix.
 
 ### Added
 
+- **The clipboard is a per-session grant: `--clipboard none|read|write|all`, profile
+  `ui.clipboard`.** `none` stays the default and is the `mxc` backend's job-object
+  `JOB_OBJECT_UILIMIT_*` mask, which is why a TUI could report "copied" while
+  `SetClipboardData` returned `ERROR_ACCESS_DENIED (5)` and nothing reached the
+  clipboard (opencode v2, measured 2026-12-07). `write` is the enforceable half:
+  the workload may replace the clipboard but not read it, and the shipped
+  `opencode.json` asks for it. A read grant is refused by name rather than shipped
+  as a capability that does nothing: with the mask lifted, `GetClipboardData`
+  still fails `ERROR_INVALID_HANDLE (6)` for the container token. The resolved
+  posture is recorded on the `SESSION_START` leaf (`ui_clipboard`), shown by
+  `saife ps --json` and filterable with `saife audit show --filter
+  "ui_clipboard=write"`. `src/bin/clipboard-probe.exe` is the behavioral
+  diagnostic; the live leg (`cargo test --features mxc-backend -- --ignored`)
+  pins both outcomes.
+
 - **A session can be asked what it allows: `caps.sandbox.invalid`.** A local facade mount (no
   sidecar, no port, no token) answers two declared operations from the policy the session
   actually applied: `GET /` for the card (write roots, read-only roots, denied CLASSES, network

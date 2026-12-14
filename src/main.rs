@@ -74,6 +74,7 @@ fn main() {
             deny_domain,
             no_prompt,
             no_interactive,
+            clipboard,
             network_profile,
             audit_strict,
             backend,
@@ -98,6 +99,7 @@ fn main() {
             deny_domain,
             no_prompt,
             no_interactive,
+            clipboard,
             network_profile,
             audit_strict,
             print_sid,
@@ -268,6 +270,12 @@ pub(crate) fn session_summary(dir: &std::path::Path, sid: &str) -> serde_json::V
                 "allow": leaf.get("net_allow").cloned().unwrap_or_else(|| serde_json::json!([])),
             }),
         );
+    }
+    // The clipboard posture is a capability a reader must be able to see: a
+    // session whose workload could replace the user's clipboard should say so
+    // where `saife ps --json` is read, not only in the chain.
+    if let Some(clipboard) = leaf.get("ui_clipboard") {
+        capabilities.insert("clipboard".into(), clipboard.clone());
     }
     if !capabilities.is_empty() {
         entry["capabilities"] = serde_json::Value::Object(capabilities);
@@ -966,6 +974,8 @@ fn run_cmd(
     deny_domain: Vec<String>,
     no_prompt: bool,
     no_interactive: bool,
+    // `--clipboard`: the CLI's override of the profile's `ui.clipboard`.
+    clipboard: Option<cli::ClipboardPolicy>,
     network_profile: Option<String>,
     audit_strict: bool,
     print_sid: bool,
@@ -1033,6 +1043,7 @@ fn run_cmd(
         &deny_domain,
         no_prompt,
         no_interactive,
+        clipboard,
         network_profile.as_deref(),
         audit_strict,
         print_sid,
@@ -1070,6 +1081,8 @@ fn run_inner(
     no_prompt: bool,
     // P3.4: `--no-interactive`, threaded to the MXC path's stdio decision.
     no_interactive: bool,
+    // `--clipboard`: the CLI's override of the profile's `ui.clipboard`.
+    clipboard: Option<cli::ClipboardPolicy>,
     network_profile: Option<&str>,
     audit_strict: bool,
     print_sid: bool,
@@ -1122,6 +1135,11 @@ fn run_inner(
     // timeout and the container deadline) read THIS value, so they cannot disagree.
     let limits = resolved.limits.resolve();
 
+    // Clipboard posture: the CLI's `--clipboard` wins over the profile's
+    // `ui.clipboard`; with neither, `none` - the mxc backend turns that into the
+    // job-object UI limits, so a TUI's own copy fails with ERROR_ACCESS_DENIED.
+    let clipboard = clipboard.unwrap_or(resolved.ui.clipboard);
+
     let sid = match sid {
         Some(s) => s.to_string(),
         None => new_session_id(),
@@ -1149,6 +1167,7 @@ fn run_inner(
         allow_host_loopback,
         allow_lan,
         no_capabilities,
+        clipboard,
         cmd,
     };
     backend::select(backend)?.run(&req)
