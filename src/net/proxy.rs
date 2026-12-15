@@ -2599,10 +2599,14 @@ async fn write_response(sock: &mut TcpStream, status: &str, headers: &str, body:
     let _ = sock.write_all(r.as_bytes()).await;
 }
 
-/// How much body a facade request may carry. A build request names a task and a
-/// profile; nothing legitimate comes close, and the cap keeps an unbounded body from
-/// becoming a memory amplifier in the supervisor.
-const MAX_FACADE_BODY: usize = 4096;
+/// How much body a facade request may carry: 1 MiB, the size a JSON API payload
+/// reaches (an issue description, a page body, a GraphQL query with variables).
+///
+/// The body is buffered in the supervisor before it is relayed, so the real bound
+/// is this value times the listener's concurrent connections. That is why it is
+/// not unbounded: a gateway that carries multi-megabyte file uploads would need a
+/// streaming request path, which this relay does not have.
+const MAX_FACADE_BODY: usize = 1024 * 1024;
 /// Upper bound for buffering the sidecar's response head while the relay
 /// extracts its status for the audit leaf. A sidecar head is a few hundred
 /// bytes; 64 KiB is generous and never read past.
@@ -3488,9 +3492,30 @@ enum FacadeAction {
     /// anything outside it is refused rather than relayed.
     OperationNotDeclared,
     /// Relay this request to the sidecar behind the mount.
-    Relay { mount: String, target: FacadeTarget },
+    ///
+    /// `forward_query` records what the DECLARATION said, because the relay needs
+    /// it: an exact path declared no query, so forwarding one would send the
+    /// sidecar a request the operator never reviewed; a prefix operation exists to
+    /// carry a real API call, and a query is part of that call.
+    Relay {
+        mount: String,
+        target: FacadeTarget,
+        forward_query: bool,
+    },
     /// Answer this request in the supervisor process: no sidecar, no port.
     Local { target: crate::plugin::LocalMount },
+}
+
+/// Whether one declared path matches, with `*` meaning "this prefix and below".
+///
+/// `*` is only valid as the final character of a declared path (validated when the
+/// manifest is read), so there is no pattern language to get wrong: a declaration
+/// is either an exact path or a prefix plus everything after it.
+fn declared_path_matches(declared: &str, path: &str) -> bool {
+    match declared.strip_suffix('*') {
+        Some(prefix) => path.starts_with(prefix),
+        None => declared == path,
+    }
 }
 
 /// The facade routing decision, as one pure function so its table is testable
@@ -3522,25 +3547,94 @@ fn facade_action(
         return FacadeAction::MethodInvalid;
     }
     // The path the sidecar will receive, with the query stripped: a manifest
-    // declares paths, not queries.
+    // declares paths, not queries. Whether the query is re-attached for the relay
+    // is decided by the DECLARATION that matched (see `forward_query`).
     let path = origin_form.split('?').next().unwrap_or(origin_form);
-    let declared = route
-        .operations()
-        .iter()
-        .any(|op| op.method.eq_ignore_ascii_case(method) && op.path == path);
-    if !declared {
-        return FacadeAction::OperationNotDeclared;
-    }
+    // An exact declaration wins over a prefix one, so a manifest can carve an
+    // exception out of a wildcard (`/x/status` exact plus `/x/*`) and keep the
+    // exact path's no-query semantics.
+    //
+    // The decision is taken in its own block so both borrows of the route's
+    // operations end before the route moves into the answer.
+    let forward_query = {
+        let operations = route.operations();
+        let exact = operations.iter().find(|op| {
+            op.method.eq_ignore_ascii_case(method) && !op.path.ends_with('*') && op.path == path
+        });
+        let matching = operations.iter().find(|op| {
+            op.method.eq_ignore_ascii_case(method) && declared_path_matches(&op.path, path)
+        });
+        match exact.or(matching) {
+            Some(matched) => matched.path.ends_with('*'),
+            None => return FacadeAction::OperationNotDeclared,
+        }
+    };
     match route {
         crate::plugin::FacadeRoute::Relay(target) => FacadeAction::Relay {
             mount: target.mount.clone(),
             target,
+            forward_query,
         },
         crate::plugin::FacadeRoute::Local(target) => FacadeAction::Local { target },
     }
 }
 
-/// Relay one `GET` to a plugin sidecar and stream the answer back verbatim.
+/// The client fields a facade request may carry to the sidecar.
+///
+/// A curated list, not a pass-through: the sidecar is a deputy running with the
+/// supervisor's rights, and every field it receives it forwards to a real origin.
+/// These are the fields an API call needs, and none of them can change framing or
+/// identity. `authorization`, `cookie`, `host`, `content-length`,
+/// `transfer-encoding` and `x-facade-token` are absent by construction, so no
+/// client can smuggle a credential to the sidecar, forge its token, or re-frame a
+/// body the supervisor already framed.
+const FACADE_FORWARDED_FIELDS: [&str; 8] = [
+    "content-type",
+    "accept",
+    "accept-language",
+    "if-match",
+    "if-none-match",
+    "range",
+    "x-atlassian-token",
+    "user-agent",
+];
+
+/// At most this many bytes of forwarded field names and values.
+const MAX_FACADE_HEADER_BYTES: usize = 4 * 1024;
+
+/// The allow-listed fields of one client head, lowercased and trimmed.
+///
+/// One occurrence per field: a duplicated `Content-Type` is a request the sidecar
+/// would have to resolve, and two readings of one head is the smuggling shape this
+/// listener refuses everywhere else.
+fn facade_forwarded_headers(head: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut budget = MAX_FACADE_HEADER_BYTES;
+    for line in head.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        if !FACADE_FORWARDED_FIELDS.contains(&name.as_str()) {
+            continue;
+        }
+        if out.iter().any(|(seen, _)| *seen == name) {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if name.len() + value.len() > budget {
+            break;
+        }
+        budget -= name.len() + value.len();
+        out.push((name, value.to_string()));
+    }
+    out
+}
+
+/// Relay one request to a plugin sidecar and stream the answer back verbatim.
 ///
 /// The client's head is NOT forwarded. The sidecar sees exactly the line the
 /// supervisor built — `GET <path> HTTP/1.0`, a `Host` of the mount and the facade
@@ -3559,6 +3653,12 @@ async fn relay_facade(
     target: &FacadeTarget,
     method: &str,
     path: &str,
+    // Whether the declaration that matched was a prefix (`PATH/*`): those carry
+    // the workload's query string, exact declarations do not.
+    forward_query: bool,
+    // The allow-listed client fields (`facade_forwarded_headers`). The supervisor
+    // builds the head; these are the only client-supplied lines in it.
+    headers: &[(String, String)],
     body: &[u8],
     req_id: Option<u64>,
     // M15: what the AUDIT leaf records - the origin-form the workload sent,
@@ -3591,11 +3691,17 @@ async fn relay_facade(
     };
     // The method is the declared one, uppercased only when it already is a token
     // (facade_action refused anything else). The body is the client's, framed by the
-    // supervisor: the sidecar still never sees a single client header.
+    // supervisor. Of the client's fields only the allow-listed ones ride along
+    // (`facade_forwarded_headers`), so a credential or a framing field cannot be
+    // smuggled into the deputy by the workload.
+    let wire_path = if forward_query { audit_path } else { path };
     let mut request = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {mount}\r\nX-Facade-Token: {}\r\n",
+        "{method} {wire_path} HTTP/1.0\r\nHost: {mount}\r\nX-Facade-Token: {}\r\n",
         target.token
     );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
     if !body.is_empty() {
         request.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
@@ -3859,7 +3965,11 @@ async fn handle_forward(
             .await;
             return Ok(());
         }
-        FacadeAction::Relay { mount, target } => {
+        FacadeAction::Relay {
+            mount,
+            target,
+            forward_query,
+        } => {
             // A declared body is forwarded, but only up to a cap: the facade relays
             // control-plane requests (a build's task and profile name), never file
             // content, and an unbounded body is a memory amplifier on the supervisor.
@@ -3894,6 +4004,7 @@ async fn handle_forward(
                 .split('?')
                 .next()
                 .unwrap_or(&fwd.origin_form);
+            let headers = facade_forwarded_headers(head);
             relay_facade(
                 &mut sock,
                 &ctx.writer,
@@ -3901,6 +4012,8 @@ async fn handle_forward(
                 &target,
                 method,
                 matched_path,
+                forward_query,
+                &headers,
                 &body,
                 Some(req_id),
                 fwd.origin_form.as_str(),

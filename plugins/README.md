@@ -141,12 +141,12 @@ without it" fallback: asking for a capability and silently not getting it is the
 failure this project exists to prevent. Sidecars are killed on every exit path,
 including early returns, before the proxy that routes to them goes away.
 
-## The sample: `tngtech`
+## The samples
 
 `plugins/tngtech/` is a stdlib-only Python sidecar that fetches
 `https://www.tngtech.com/` and serves it at `GET /`; `GET /status` is the health
 probe; every other path, and every request without the facade token, is refused.
-It exists to prove the transport before any secret handling does.
+It is the minimal transport proof: one fetch, one path, no secret.
 
 ```
 mkdir -p "$USERPROFILE/.sandbox/plugins"
@@ -162,9 +162,17 @@ was granted). `--no-prompt` keeps the deny half deterministic: an unattended run
 has no dialog, and an answered "allow and remember" prompt would write a learned
 entry that admits the host.
 
+`plugins/http-gateway/` is the real one: a route table names an origin, an auth
+shape and a **secret name**, and the workload calls
+`http://web.sandbox.invalid/<route>/<path>` for the origin's answer. The
+credential stays on the host. It is a forwarder, not an API client — see its
+README for the schema, the refusal vocabulary, and why the credential has to be
+narrowed at the provider rather than by URL pattern. `plugins/ssh-gateway/` is
+the same shape for SSH verbs on declared hosts.
+
 ## What the POC does not do
 
-No secret resolution (`secrets` is parsed, never read), no non-GET methods, no
-per-operation enforcement by the supervisor, no AppContainer wiring (plugins are
-`--backend mxc` only), no SSE size/keep-alive policy, no `saife plugin list`,
-and no redaction of sidecar log output (there is nothing to redact yet).
+No per-operation enforcement inside a service-specific sidecar, no OAuth token
+refresh, no streaming *request* bodies (1 MiB, buffered once), no AppContainer
+wiring (plugins are `--backend mxc` only), no SSE size/keep-alive policy, and no
+`saife plugin list`.

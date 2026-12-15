@@ -13,6 +13,7 @@ mod paths;
 mod profile;
 mod runner;
 mod sandbox;
+mod secret;
 mod security_groups;
 mod setup;
 mod signing;
@@ -117,6 +118,7 @@ fn main() {
         Cmd::Profile { action } => profile_cmd(action),
         Cmd::Credentials => credentials_cmd(),
         Cmd::Runner { subcommand } => runner_cmd(subcommand),
+        Cmd::Secret { subcommand } => secret_cmd(subcommand),
         Cmd::Learned {
             subcommand,
             profile,
@@ -487,6 +489,114 @@ fn runner_cmd(action: cli::RunnerSub) -> i32 {
                 size as f64 / (1024.0 * 1024.0)
             );
             0
+        }
+    }
+}
+
+/// `saife secret`: the operator's side of the credential store.
+///
+/// This is the ONLY command that ever holds a plaintext value, and it holds it
+/// for one call: the value moves from stdin into a `SecretValue` (which wipes
+/// itself) before the store sees it. Nothing here prints a value — a listing
+/// shows a fingerprint, and `set` confirms with a fingerprint and a byte count so
+/// a truncated paste is visible without revealing the token.
+fn secret_cmd(action: cli::SecretSub) -> i32 {
+    use cli::SecretSub;
+    use secret::{CredManStore, SecretStore, SecretValue};
+    let store = CredManStore::new();
+    match action {
+        SecretSub::Set { plugin, name } => {
+            let target = match secret::target_for(&plugin, &name) {
+                Ok(target) => target,
+                Err(e) => {
+                    eprintln!("[saife] {e:#}");
+                    return 2;
+                }
+            };
+            let mut line = String::new();
+            if let Err(e) = std::io::stdin().read_line(&mut line) {
+                eprintln!("[saife] could not read the value from stdin: {e}");
+                return 2;
+            }
+            while line.ends_with('\n') || line.ends_with('\r') {
+                line.pop();
+            }
+            if line.is_empty() {
+                eprintln!("[saife] refusing an empty value for {target} (read from stdin)");
+                return 2;
+            }
+            // `take` moves the line's buffer into the value, so the plaintext
+            // exists in one allocation that wipes itself, not two.
+            let value = SecretValue::new(std::mem::take(&mut line));
+            match store.write(&target, &value) {
+                Ok(()) => {
+                    println!(
+                        "stored {target} (fingerprint {}, {} bytes)",
+                        value.fingerprint(),
+                        value.expose().len()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("[saife] {e:#}");
+                    1
+                }
+            }
+        }
+        SecretSub::List { plugin } => match store.list(plugin.as_deref()) {
+            Ok(entries) if entries.is_empty() => {
+                println!("(no stored secrets)");
+                0
+            }
+            Ok(entries) => {
+                let plugin_w = entries
+                    .iter()
+                    .map(|e| e.plugin.len())
+                    .max()
+                    .unwrap_or(0)
+                    .max("PLUGIN".len());
+                let name_w = entries
+                    .iter()
+                    .map(|e| e.name.len())
+                    .max()
+                    .unwrap_or(0)
+                    .max("NAME".len());
+                println!("{:<plugin_w$}  {:<name_w$}  FINGERPRINT", "PLUGIN", "NAME");
+                for entry in entries {
+                    println!(
+                        "{:<plugin_w$}  {:<name_w$}  {}",
+                        entry.plugin, entry.name, entry.fingerprint
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("[saife] {e:#}");
+                1
+            }
+        },
+        SecretSub::Delete { plugin, name } => {
+            let target = match secret::target_for(&plugin, &name) {
+                Ok(target) => target,
+                Err(e) => {
+                    eprintln!("[saife] {e:#}");
+                    return 2;
+                }
+            };
+            match store.delete(&target) {
+                Ok(true) => {
+                    println!("removed {target}");
+                    0
+                }
+                Ok(false) => {
+                    eprintln!("[saife] no stored secret at {target}");
+                    1
+                }
+                Err(e) => {
+                    eprintln!("[saife] {e:#}");
+                    1
+                }
+            }
         }
     }
 }

@@ -8,7 +8,35 @@ minor release may break the profile schema; the error message names the fix.
 
 ## [Unreleased]
 
+Credentials the sandbox never holds: a Windows Credential Manager store, a value type that
+cannot be printed or serialised by accident, a redacted sidecar log, and an HTTP gateway that
+relays declared requests to declared origins with the credential attached host-side. The facade
+grew the two things a gateway needs — prefix declarations that carry the query string, and a
+curated allow-list of client fields — and still forwards no client credential and no framing
+field.
+
 ### Added
+
+- **`saife secret set|list|delete`.** Values live in Windows Credential Manager as
+  `saife/<plugin>/<NAME>`; `set` reads from stdin so the value never lands in argv or the shell
+  history, and `list` shows plugin, name and an 8-character fingerprint, never the value.
+
+- **`SecretValue`.** No `Serialize`, `Debug` and `Display` print `<redacted>`, bytes zeroed on
+  drop. A manifest names a secret; a profile, a route table and an audit leaf can carry the name
+  and nothing else.
+
+- **Launch-time resolution with fail-closed semantics.** A required name with no stored value
+  refuses the session before any process starts (`secret_missing{<plugin>/<NAME>}`, exit 5); the
+  value reaches the sidecar as `SIDECAR_SECRET_<NAME>`.
+
+- **Redacted sidecar log.** When a plugin has secrets, its stdout/stderr are piped through a
+  redactor before they reach `%LOCALAPPDATA%\saife\sidecar-logs`, so a sidecar that prints its
+  environment cannot leave the value in a file the workload can read.
+
+- **`plugins/http-gateway/`.** Route table (origin, auth, methods, `path_allow`, `path_deny`,
+  timeout), four auth shapes, `http://web.sandbox.invalid/<route>/<path>` addressing, streamed
+  responses, redirects returned rather than followed, and named refusals. Policy tests run under
+  `python -m unittest`; a hermetic Rust leg drives the real sidecar against a loopback origin.
 
 - **The clipboard is a per-session grant: `--clipboard none|read|write|all`, profile
   `ui.clipboard`.** `none` stays the default and is the `mxc` backend's job-object
@@ -37,9 +65,11 @@ minor release may break the profile schema; the error message names the fix.
   egress grant. `--no-capabilities` removes the mount. The agent-facing skill and shim are in
   `contrib/opencode-skill/saife-caps/`; the design record is
   `docs/plans/2026-12-06-capability-oracle.md`.
+
 - **The `SESSION_START` leaf records the egress posture** (`net_posture`, `net_allow`), beside the
   filesystem policy it already recorded, so "could this session reach the network?" is answerable
   from the audit chain alone.
+
 - **`saife ps --json` shows what each session was given**, read from that leaf: write and
   read-only roots, denied classes, network posture. `saife ps --all` lists every session rather
   than the newest. A chain whose root cannot be read is reported as a session with an `error` key
@@ -56,6 +86,7 @@ minor release may break the profile schema; the error message names the fix.
   message (RUSTSEC-2026-0659), and `Url::origin()` recursed once per `blob:` prefix until the
   stack died (RUSTSEC-2026-0592). The first two matter here because profile and manifest JSON
   are untrusted input; the lock now carries `serde_json` 1.0.157 and `url` 2.5.9.
+
 - **The signature stack is on `curve25519-dalek` 5.1.0**, through `ed25519-dalek` 3.0.0, which
   closes RUSTSEC-2026-0620 (a scalar-multiplication bug in the AVX-512 backend). Only a nightly
   build with that backend was affected, and no release was ever built that way, but the gate
@@ -66,11 +97,21 @@ minor release may break the profile schema; the error message names the fix.
 
 ### Changed
 
+- **Facade declarations.** A manifest path ending in `*` declares a prefix and carries the
+  workload's query string; an exact path keeps its no-query semantics, and an exact declaration
+  wins over a prefix one. A malformed star placement is refused at load.
+
+- **Facade request bodies up to 1 MiB** (from 4 KiB), and a curated allow-list of client fields
+  (`content-type`, `accept`, `accept-language`, `if-match`, `if-none-match`, `range`,
+  `x-atlassian-token`, `user-agent`) is relayed instead of no header at all. `authorization`,
+  `cookie`, `host`, `content-length` and `x-facade-token` still cannot reach a sidecar.
+
 - **`chrono` is the one advisory that stays, and `deny.toml` now says why.** It is unmaintained
   in every version (RUSTSEC-2026-0543) and arrives only through the exact-pinned `mxc-sdk` 1.0.1;
   this project has no direct `chrono` use - `src/main.rs` formats its own timestamps to avoid the
   dependency. There is no version to move to and no way to drop it from here, so it carries a
   written ignore that names the exit condition (an `mxc-sdk` bump that leaves `chrono`).
+
 - **Dependencies refreshed, and the console-colour pair is held back on purpose.** The lock moves
   to the current patch releases (`tokio` 1.54.2, `clap` 4.6.10, `serde`/`serde_core`/
   `serde_derive` 1.0.230, `serde_json` 1.0.157, `url` 2.5.9, `sha2` 0.11.3, `socket2` 0.6.7,
@@ -95,14 +136,17 @@ minor release may break the profile schema; the error message names the fix.
   oracle and the session's `SESSION_START` leaf disagreed about the same run. `caps::Applied`
   is now built by the backend from the same value it hands its launch, and the AppContainer
   path records the filesystem policy on its root for the first time (`with_filesystem`).
+
 - **A host answer says what it covers.** `unlisted` now carries `reason: no_static_rule`,
   `scope: static_rules_only` and the session's `prompt` setting, instead of the
   `would_prompt` prediction that a learned entry or a standing answer could falsify. A
   loopback literal (`127.0.0.1`, `::1`) is `denied / loopback_refused`, mirroring the
   proxy's first rung.
+
 - **An operator or machine-policy deny is not confirmed.** Only the builtin credential
   classes answer `denied`; a deny the operator or a policy wrote answers like any other
   ungranted path, so the endpoint cannot be used to test guesses against that list.
+
 - **Checks are audited within a budget.** The first eight `GET /check` requests per
   listener write a `CAPABILITY_CHECK` leaf (mount, path, disposition, decision, status);
   past that, one aggregate leaf per window carries `suppressed`, the same arithmetic the

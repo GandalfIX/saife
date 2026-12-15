@@ -511,7 +511,7 @@ pub fn load_plugin_from(roots: &[PluginRoot], name: &str) -> Result<Plugin> {
 
 /// A plugin name is one directory label. Dots and separators are refused so a
 /// name can never address a path outside its root.
-fn validate_plugin_name(name: &str) -> Result<()> {
+pub(crate) fn validate_plugin_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name.len() <= 64
         && name
@@ -558,7 +558,43 @@ fn read_manifest(path: &Path, requested: &str) -> Result<PluginManifest> {
             path.display()
         );
     }
+    for operation in &manifest.operations {
+        validate_operation(operation)
+            .map_err(|e| anyhow::anyhow!("plugin_manifest_invalid: {}: {e}", path.display()))?;
+    }
     Ok(manifest)
+}
+
+/// One declared `(method, path)`.
+///
+/// `path` may end in a single `*`, meaning "this prefix and below" — the shape an
+/// HTTP gateway route declares (`/rest/api/3/*`). Everything else is refused here
+/// rather than at request time: a declaration is the operator's reviewed surface,
+/// so a malformed one must not silently match nothing, and it must not match more
+/// than it says. Two stars (`/a/**`) and a star in the middle (`/a/*/b`) are both
+/// refused because their meaning would be a pattern language this code does not
+/// implement.
+fn validate_operation(operation: &Operation) -> Result<()> {
+    if operation.method.is_empty()
+        || !operation.method.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        bail!(
+            "operation method `{}` is not an HTTP token (letters only)",
+            operation.method
+        );
+    }
+    let path = operation.path.as_str();
+    if !path.starts_with('/') {
+        bail!("operation path `{path}` must start with `/`");
+    }
+    if path.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        bail!("operation path `{path}` must not contain whitespace or control characters");
+    }
+    let stars = path.matches('*').count();
+    if stars > 1 || (stars == 1 && !path.ends_with('*')) {
+        bail!("operation path `{path}` may use `*` only as its final character");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -618,6 +654,58 @@ mod tests {
         assert_eq!(m.operations.len(), 1);
         assert_eq!(m.operations[0].method, "GET");
         assert_eq!(m.operations[0].path, "/");
+    }
+
+    // ---- declared operations ---------------------------------------------
+
+    /// A path is exact or a prefix; there is no pattern language. The operator's
+    /// declaration is the control, so a shape this code cannot honour is refused
+    /// at load rather than quietly matching nothing at request time.
+    #[test]
+    fn an_operation_path_is_exact_or_a_trailing_prefix() {
+        for good in ["/", "/build", "/rest/api/3/*", "/*"] {
+            let op = Operation {
+                method: "GET".into(),
+                path: good.into(),
+            };
+            validate_operation(&op).unwrap_or_else(|e| panic!("{good} must be accepted: {e}"));
+        }
+        for bad in [
+            "",              // no leading slash
+            "rest/api/3",    // no leading slash
+            "/rest/*/issue", // a star in the middle
+            "/rest/**",      // two stars
+            "/rest/ issue",  // whitespace
+            "/rest/\u{7f}",  // control character
+        ] {
+            let op = Operation {
+                method: "GET".into(),
+                path: bad.into(),
+            };
+            assert!(
+                validate_operation(&op).is_err(),
+                "{bad:?} must be refused as a declared path"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operation_method_must_be_a_token() {
+        for bad in ["", "GE T", "GET\r\nX: y", "get2"] {
+            let op = Operation {
+                method: bad.into(),
+                path: "/".into(),
+            };
+            assert!(
+                validate_operation(&op).is_err(),
+                "{bad:?} must be refused as a method"
+            );
+        }
+        let op = Operation {
+            method: "PATCH".into(),
+            path: "/".into(),
+        };
+        validate_operation(&op).unwrap();
     }
 
     // ---- M14: every shipped manifest must load ----------------------------

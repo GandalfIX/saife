@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "name": "http-gateway",
+  "version": "0.1.0",
+  "description": "Generic HTTP gateway: relays declared requests to declared origins, with the credential attached host-side and never inside the sandbox.",
+  "mount": "web",
+  "command": ["python", "sidecar.py"],
+  "health": {
+    "path": "/status",
+    "timeout_ms": 15000,
+    "interval_ms": 250
+  },
+  "operations": [
+    { "method": "GET", "path": "/status" },
+    { "method": "GET", "path": "/routes" },
+    { "method": "GET", "path": "/*" },
+    { "method": "HEAD", "path": "/*" },
+    { "method": "POST", "path": "/*" },
+    { "method": "PUT", "path": "/*" },
+    { "method": "PATCH", "path": "/*" },
+    { "method": "DELETE", "path": "/*" }
+  ],
+  "secrets": [],
+  "config": {
+    "routes_file": "%USERPROFILE%\\.saife\\http-gateway.json"
+  }
+}
