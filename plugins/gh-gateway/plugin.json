@@ -1,0 +1,41 @@
+{
+    "schema_version": 1,
+    "name": "gh-gateway",
+    "version": "0.1.0",
+    "description": "GitHub CLI gateway: runs declared gh verbs for a sandboxed workload, holding the token outside the container.",
+    "mount": "gh",
+    "command": [
+        "python",
+        "sidecar.py"
+    ],
+    "health": {
+        "path": "/status",
+        "timeout_ms": 15000,
+        "interval_ms": 250
+    },
+    "operations": [
+        {
+            "method": "GET",
+            "path": "/status"
+        },
+        {
+            "method": "GET",
+            "path": "/verbs"
+        },
+        {
+            "method": "POST",
+            "path": "/exec"
+        }
+    ],
+    "secrets": [
+        {
+            "name": "GITHUB_TOKEN",
+            "required": false,
+            "description": "Default credential, used when the policy names none; a policy may name another stored secret instead.",
+            "pattern": "^[A-Za-z0-9_]{20,255}$"
+        }
+    ],
+    "config": {
+        "policy_file": "%USERPROFILE%\\.saife\\gh-gateway.json"
+    }
+}

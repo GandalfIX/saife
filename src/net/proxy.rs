@@ -2677,8 +2677,14 @@ fn url_query_param(query: &str, key: &str) -> Option<String> {
 
 /// Read a request body: `leftover` bytes already arrived past the head
 /// terminator, plus the remainder from the socket, bounded by the
-/// declared Content-Length. The cap sits far above the largest legal
-/// intent body; anything past it fails JSON parsing with a 400 anyway.
+/// declared Content-Length AND by `cap`.
+///
+/// `cap` is the CALLER's contract, not a constant here: the two endpoints that
+/// read a body disagree by design (the intent API accepts a short JSON object,
+/// the facade relays up to [`MAX_FACADE_BODY`]). A single 4 KiB cap shared by
+/// both silently truncated a relayed body, so the caller's own
+/// `content_length > cap` check never fired and the sidecar was handed a
+/// half-decoded frame ("body must be JSON" for a body that was merely large).
 ///
 /// L-C (security review 2026-11-09): the read is bounded by
 /// [`BODY_READ_TIMEOUT`]. A client that declares a body and sends nothing
@@ -2686,9 +2692,13 @@ fn url_query_param(query: &str, key: &str) -> Option<String> {
 /// pin the whole inflight budget with no bytes on the wire. On expiry the
 /// empty body is returned and the caller proceeds to close the connection, so
 /// a stalled body is closed, not parked.
-async fn read_body(sock: &mut TcpStream, head: &str, leftover: &[u8]) -> Vec<u8> {
-    const BODY_CAP: usize = 4096;
-    let want = content_length(head).unwrap_or(0).min(BODY_CAP);
+async fn read_body(
+    sock: &mut TcpStream,
+    head: &str,
+    leftover: &[u8],
+    cap: usize,
+) -> Vec<u8> {
+    let want = content_length(head).unwrap_or(0).min(cap);
     let seeded = leftover[..leftover.len().min(want)].to_vec();
     tokio::time::timeout(BODY_READ_TIMEOUT, async {
         let mut body = seeded;
@@ -2705,6 +2715,9 @@ async fn read_body(sock: &mut TcpStream, head: &str, leftover: &[u8]) -> Vec<u8>
     .unwrap_or_default()
 }
 
+/// The intent API's body budget: two short JSON objects, never a document.
+const INTENT_BODY_CAP: usize = 4096;
+
 /// POST /sandbox/intent: the agent (re-)declares its intent for a
 /// target. Body: `{"target": string, "reason": string}`. Malformed
 /// bodies, missing fields, or a blank target are a 400 ([G-57, D-4]);
@@ -2715,7 +2728,7 @@ async fn intent_record(
     head: &str,
     leftover: &[u8],
 ) -> Result<()> {
-    let body = read_body(sock, head, leftover).await;
+    let body = read_body(sock, head, leftover, INTENT_BODY_CAP).await;
     let v: serde_json::Value = match serde_json::from_slice::<serde_json::Value>(&body) {
         Ok(v) if v.is_object() => v,
         _ => {
@@ -2746,7 +2759,7 @@ async fn intent_explain(
     head: &str,
     leftover: &[u8],
 ) -> Result<()> {
-    let body = read_body(sock, head, leftover).await;
+    let body = read_body(sock, head, leftover, INTENT_BODY_CAP).await;
     let v: serde_json::Value = match serde_json::from_slice::<serde_json::Value>(&body) {
         Ok(v) if v.is_object() => v,
         _ => {
@@ -3992,7 +4005,7 @@ async fn handle_forward(
                 .await;
                 return Ok(());
             }
-            let body = read_body(&mut sock, head, leftover).await;
+            let body = read_body(&mut sock, head, leftover, MAX_FACADE_BODY).await;
             // M15 (security review 2026-11-09): relay the exact path that
             // matched - the query-stripped one. The declaration was consulted
             // on `facade_action`'s stripped path ("a manifest declares paths,
@@ -4064,7 +4077,9 @@ async fn handle_forward(
             // Drain a declared body before answering: closing a socket that still
             // holds unread inbound data makes Windows send a RST, and the RST can
             // destroy the tail of THIS response before the client reads it.
-            let _ = read_body(&mut sock, head, leftover).await;
+            // The caps mount answers GET/HEAD; draining is best-effort, so the
+            // smallest cap wins and a lying Content-Length cannot stall this handler.
+            let _ = read_body(&mut sock, head, leftover, INTENT_BODY_CAP).await;
             write_response(
                 &mut sock,
                 reply.status,

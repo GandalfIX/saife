@@ -83,6 +83,7 @@ fn main() {
             sid,
             plugin,
             plugin_dir,
+            plugin_config,
             runner,
             allow_host_loopback,
             allow_lan,
@@ -107,6 +108,7 @@ fn main() {
             sid,
             plugin,
             plugin_dir,
+            plugin_config,
             runner,
             allow_host_loopback,
             allow_lan,
@@ -1093,6 +1095,9 @@ fn run_cmd(
     // P4.1/P1.x: `--plugin` / `--plugin-dir`, repeatable and order-sensitive.
     plugin: Vec<String>,
     plugin_dir: Vec<String>,
+    // `--plugin-config <plugin>.<key>=<value>`: one session's override of a
+    // manifest-declared config entry.
+    plugin_config: Vec<String>,
     // `--runner`: the build runner's facade mount for this session.
     runner: bool,
     // `--allow-host-loopback`: ADR-0007's session mode.
@@ -1160,6 +1165,7 @@ fn run_cmd(
         sid.as_deref(),
         &plugin,
         &plugin_dir,
+        &plugin_config,
         runner,
         allow_host_loopback,
         allow_lan,
@@ -1201,6 +1207,8 @@ fn run_inner(
     plugins: &[String],
     // `--plugin-dir` roots, in the order given (repeatable).
     plugin_dirs: &[String],
+    // `--plugin-config`: one session's override of a manifest-declared config entry.
+    plugin_config: &[String],
     // `--runner`: wire the build runner's facade mount and listener for this session.
     enable_runner: bool,
     // `--allow-host-loopback`: ADR-0007's session mode, threaded to the MXC path.
@@ -1273,6 +1281,7 @@ fn run_inner(
         no_interactive,
         plugins,
         plugin_dirs,
+        plugin_config,
         enable_runner,
         allow_host_loopback,
         allow_lan,

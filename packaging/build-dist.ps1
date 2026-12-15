@@ -175,6 +175,22 @@ New-Item -ItemType Directory -Path (Join-Path $pluginDst 'agents/opencode') -For
 Copy-Item (Join-Path $pluginSrc 'plugin.json'), (Join-Path $pluginSrc 'sidecar.py') -Destination $pluginDst
 Copy-Item (Join-Path $pluginSrc 'agents/opencode/SKILL.md') -Destination (Join-Path $pluginDst 'agents/opencode')
 
+# The GitHub CLI gateway ships beside the transport sample. It is the only way to
+# give a workload `gh` without its token, and the receiving machine needs the
+# example policy and the README that says what to narrow. The unit tests stay out:
+# they are a CI gate, not a runtime file.
+$ghSrc = Join-Path $root 'plugins/gh-gateway'
+$ghDst = Join-Path $dist 'plugins/gh-gateway'
+New-Item -ItemType Directory -Path $ghDst -Force | Out-Null
+Copy-Item (Join-Path $ghSrc 'plugin.json'), (Join-Path $ghSrc 'sidecar.py'),
+          (Join-Path $ghSrc 'README.md'), (Join-Path $ghSrc 'gh-gateway.example.json') `
+          -Destination $ghDst
+# The agent skill travels with the plugin: an agent that does not know the mount
+# exists calls the real GitHub host, gets a policy denial, and reports it as a bug.
+New-Item -ItemType Directory -Path (Join-Path $ghDst 'agents/opencode') -Force | Out-Null
+Copy-Item (Join-Path $ghSrc 'agents/opencode/SKILL.md') `
+          -Destination (Join-Path $ghDst 'agents/opencode')
+
 Copy-Item (Join-Path $PSScriptRoot 'README.txt') -Destination $dist
 
 # Compliance artifacts, generated from Cargo.lock - never hand-edited. The MIT,

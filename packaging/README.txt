@@ -20,6 +20,12 @@ Contents
   plugins/tngtech/plugin.json         example host-side sidecar plugin
   plugins/tngtech/sidecar.py          its implementation (Python 3, stdlib only)
   plugins/tngtech/agents/opencode/    the agent skill that teaches opencode to use it
+  plugins/gh-gateway/plugin.json      GitHub CLI gateway (token stays host-side)
+  plugins/gh-gateway/sidecar.py       its implementation (Python 3, stdlib only)
+  plugins/gh-gateway/README.md        policy file, accepted verbs, limits
+  plugins/gh-gateway/gh-gateway.example.json
+                                      example policy - copy and narrow it
+  plugins/gh-gateway/agents/opencode/ the agent skill that teaches opencode to use it
   THIRD-PARTY-LICENSES.md            license texts of every bundled dependency
   saife-<version>-sbom-<arch>.cdx.json
                                       machine-readable SBOM (CycloneDX 1.6)
@@ -34,7 +40,9 @@ Requirements on the target machine
       - `--backend appcontainer` also runs on Windows 10 1709+, but network sessions
         there require an elevated shell (loopback firewall exemption).
   * No administrator rights, no service, no installer for the mxc path.
-  * Python 3 on PATH only if you use the bundled tngtech plugin.
+  * Python 3 on PATH only if you use the bundled tngtech or gh-gateway plugin.
+  * For gh-gateway: the GitHub CLI (gh.exe) installed on the host, and a token
+    stored with  saife secret set gh-gateway GITHUB_TOKEN  (read from stdin).
 
 
 Install (2 minutes)
@@ -51,6 +59,16 @@ Install (2 minutes)
   4. Optional, for opencode: copy
          plugins\tngtech\agents\opencode\SKILL.md
      to  %USERPROFILE%\.config\opencode\skills\sidecar-tngtech\SKILL.md
+     and check it with:  opencode debug skill
+  5. Optional, GitHub CLI without giving the sandbox its token:
+         plugins\gh-gateway  ->  %USERPROFILE%\.saife\plugins\gh-gateway
+         plugins\gh-gateway\gh-gateway.example.json  ->
+                 %USERPROFILE%\.saife\gh-gateway.json
+     Then narrow that policy file (verbs, repos) and store a fine-grained token
+     with  saife secret set gh-gateway GITHUB_TOKEN  (it reads standard input).
+     For opencode, also copy
+         plugins\gh-gateway\agents\opencode\SKILL.md
+     to  %USERPROFILE%\.config\opencode\skills\gh-gateway\SKILL.md
      and check it with:  opencode debug skill
 
 
@@ -102,6 +120,18 @@ Plugins (sidecars)
   a cloned repository must not be able to run host-side code by being built.
 
   The bundled plugin needs Python 3 and fetches https://www.tngtech.com/.
+
+  gh-gateway runs the GitHub CLI for the workload and keeps the token outside:
+  the workload names a verb from a policy file, never a free command line.
+
+      .\saife.exe run --block-net --plugin gh-gateway --allow-cwd -- ^
+          cmd /c "curl.exe -s http://gh.sandbox.invalid/status"
+
+  Only verbs declared in %USERPROFILE%\.saife\gh-gateway.json can run, only the
+  declared repos can be named, and --repo/-R/--hostname are refused in arguments.
+  gh runs host-side with your stored token; the sandbox never sees it. `git` is
+  not part of this plugin. Read plugins\gh-gateway\README.md before widening the
+  policy: the verb list stops mistakes, the TOKEN's scope is the real boundary.
 
 
 What NOT to copy from another machine

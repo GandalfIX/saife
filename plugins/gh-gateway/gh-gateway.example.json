@@ -1,0 +1,22 @@
+{
+  "verbs": [
+    "pr list",
+    "pr view",
+    "pr diff",
+    "issue list",
+    "issue view",
+    "run list",
+    "run view",
+    "repo view",
+    "api"
+  ],
+  "repos": [
+    "acme/app"
+  ],
+  "credential": "GITHUB_TOKEN",
+  "workspace": "%USERPROFILE%\\projekte\\acme-app",
+  "max_output_mb": 8,
+  "timeout_s": 120,
+  "concurrent": 4,
+  "host": null
+}

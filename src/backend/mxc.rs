@@ -31,6 +31,7 @@ impl ContainmentBackend for MxcBackend {
             req.no_interactive,
             req.plugins,
             req.plugin_dirs,
+            req.plugin_config,
             req.enable_runner,
             req.allow_host_loopback,
             req.allow_lan,
@@ -180,6 +181,8 @@ fn run_mxc_session(
     no_interactive: bool,
     plugins: &[String],
     plugin_dirs: &[String],
+    // `--plugin-config`: one session's override of a manifest-declared config entry.
+    plugin_config: &[String],
     // `--runner`: start the build runner and publish its facade mount.
     enable_runner: bool,
     allow_host_loopback: bool,
@@ -371,15 +374,51 @@ fn run_mxc_session(
     //      reverse declaration order): a sidecar never outlives the route that
     //      points at it, and every `?` below unwinds through both.
     let roots: Vec<std::path::PathBuf> = plugin_dirs.iter().map(std::path::PathBuf::from).collect();
+    // `--plugin-config`: parsed and checked BEFORE the first spawn, so a typo is a
+    // refusal rather than a session running with a value nobody asked for. The
+    // manifest is the allow-list - an override may change a key it declares, never
+    // add one - and an override for a plugin this session does not load is refused
+    // rather than ignored.
+    let overrides = match plugin::parse_config_overrides(plugin_config) {
+        Ok(overrides) => overrides,
+        Err(e) => {
+            eprintln!("[saife] {e:#}");
+            return Ok(EXIT_PLUGIN_REFUSED);
+        }
+    };
+    if let Err(e) = plugin::check_overrides_name_loaded_plugins(plugins, &overrides) {
+        eprintln!("[saife] {e:#}");
+        return Ok(EXIT_PLUGIN_REFUSED);
+    }
     let mut sidecars: Vec<plugin::sidecar::Sidecar> = Vec::new();
     for name in plugins {
-        let loaded = match plugin::load_plugin(name, &roots) {
+        let mut loaded = match plugin::load_plugin(name, &roots) {
             Ok(loaded) => loaded,
             Err(e) => {
                 eprintln!("[saife] plugin '{name}' refused: {e:#}");
                 return Ok(EXIT_PLUGIN_REFUSED);
             }
         };
+        // Applied to the manifest, which is where the sidecar's environment is
+        // built from (`SIDECAR_CFG_<KEY>`): one code path, so an overridden value
+        // and a declared one cannot diverge.
+        if let Err(e) = plugin::apply_config_overrides(&mut loaded.manifest, name, &overrides) {
+            eprintln!("[saife] plugin '{name}' refused: {e:#}");
+            return Ok(EXIT_PLUGIN_REFUSED);
+        }
+        for change in overrides.iter().filter(|change| change.plugin == *name) {
+            // Loud, and in the audit chain: the operator's command line decides
+            // what a plugin runs with, so the session's record has to carry it.
+            eprintln!("[saife] plugin '{name}': {}.{} = {}", name, change.key, change.value);
+            let mut event = serde_json::Map::new();
+            event.insert("op".into(), serde_json::json!("PLUGIN_CONFIG"));
+            event.insert("plugin".into(), serde_json::json!(change.plugin));
+            event.insert("key".into(), serde_json::json!(change.key));
+            event.insert("value".into(), serde_json::json!(change.value));
+            if let Err(e) = audit_writer.append(event) {
+                eprintln!("[saife] plugin '{name}': audit record failed: {e:#}");
+            }
+        }
         // Resolve the manifest's declared secret NAMES before anything spawns: a
         // required name with no stored value refuses the session here, and the
         // value it reads crosses exactly one boundary (the sidecar's environment).

@@ -37,6 +37,30 @@ field.
   timeout), four auth shapes, `http://web.sandbox.invalid/<route>/<path>` addressing, streamed
   responses, redirects returned rather than followed, and named refusals. Policy tests run under
   `python -m unittest`; a hermetic Rust leg drives the real sidecar against a loopback origin.
+- **`plugins/gh-gateway/`.** The GitHub CLI with a declared surface: `POST /exec` names one verb
+  from a policy file (`"pr list"`, `"api"`, …), one repository from an allow-list, and an argument
+  array whose tokens are one argv element each. `gh` runs host-side with the stored token, a
+  plugin-private `GH_CONFIG_DIR` (the operator's own `gh auth login` never authorises a call), a
+  minimal child environment, a bounded reader and a timeout that kill the child. A verb, repo or
+  `--repo`/`--hostname` override that is not declared is refused before any process starts. This is
+  the shape a sandboxed `gh` needs: the CLI speaks HTTPS only, so the plain-HTTP facade cannot be
+  its upstream, and the alternative — a token in the workload's environment — is the leak the
+  credential store exists to prevent. An opencode skill ships beside it (`agents/opencode/`) so an
+  agent learns the mount, the argv rules and the stdin path instead of trying the real host and
+  reporting the policy denial as a bug. `api` is exempt from the `repos` allow-list it cannot
+  bound, and a `repo` field on `api` is refused (`api_takes_no_repo`) because `gh api` has no
+  `--repo` flag.
+- **`--plugin-config <plugin>.<key>=<value>`.** One plugin directory now serves several policies: the
+  flag sets a single `config` entry for one session, and the manifest is the allow-list - only a key
+  it already declares may be set, so the flag cannot introduce configuration that never shipped.
+  Malformed pairs, an unknown plugin, an undeclared key and a key set twice are refused by name
+  before any sidecar spawns, and every applied override is printed and appended to the audit chain.
+- **A policy may name its credential.** `"credential": "ACME_TOKEN"` in a `gh-gateway` policy makes
+  the sidecar resolve `SIDECAR_SECRET_<NAME>` and, failing that, read `saife/<plugin>/<NAME>` from
+  Credential Manager itself. The manifest's `GITHUB_TOKEN` becomes an optional default, and a
+  session whose credential has no value refuses to start (`credential_missing`) instead of serving
+  calls that cannot work. With the policy carrying verbs, repositories and the credential, one
+  plugin directory covers every repository set an operator runs.
 
 - **The clipboard is a per-session grant: `--clipboard none|read|write|all`, profile
   `ui.clipboard`.** `none` stays the default and is the `mxc` backend's job-object
@@ -164,6 +188,16 @@ field.
   `Remove-StaleSaifeFirewallRules.ps1` (cleans up the rules a host already accumulated) and the
   two AppContainer-ACE recovery scripts that used to sit in `tests/` - they are host repairs, not
   tests, and nothing in the suite calls them.
+
+### Fixed
+
+- **A relayed facade body above 4 KiB was truncated.** `read_body` carried one shared 4 KiB cap
+  (the intent API's budget) and the facade path used it while checking `Content-Length` against
+  `MAX_FACADE_BODY` (1 MiB). The over-size refusal therefore never fired and the sidecar received a
+  half-decoded frame: a `gh pr review --body-file -` body above ~3.9 KiB answered `400 body must
+  be JSON` instead of reaching GitHub. The cap is now the caller's — 4 KiB for the intent
+  endpoints, 1 MiB for the relay — with a regression test that fails on the shared constant
+  (measured before the fix: 4096 bytes relayed, 8196 truncated).
 
 ## [0.6.0] - 2026-11-12
 
