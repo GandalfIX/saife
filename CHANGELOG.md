@@ -102,6 +102,24 @@ field.
   case-insensitively because Windows environment names are - each carries the sandbox's own
   wiring, and a profile that could rewrite it would break the shims, the session marker or
   the egress path it is meant to use.
+
+- **The audit chain records which binary held each proxied connection: `socket_owner`.** The proxy
+  authenticates the *session* by run token, so every process in the session could use every
+  allow-listed host and the chain could not say which one actually made a request. Every
+  CONNECT-family leaf now carries `{status, pid, real_path, sha256}`, measured while the
+  connection is live: the exact four-tuple is matched in the kernel TCP table
+  (`GetExtendedTcpTable`, both address families), the owning PID is resolved to its image path
+  (`QueryFullProcessImageNameW`) and the binary is hashed. `status` is `identified`, `self` (the
+  supervisor's own sockets - facade probes, intent endpoints, health checks - which must never
+  pass for a workload) or `unknown` (row gone because the client closed first, zero-PID system
+  row, ambiguous rows, OS refusal). `unknown` is recorded as a gap, never guessed into an
+  identity, and the row's state is ignored on purpose so a half-closed connection still names its
+  owner. Evidence only: no decision reads it, which is what makes it safe to land before the
+  binary-scoped rules it enables. The measurement runs on a connection the peer has **not**
+  authenticated yet, so its cost is bounded: it happens on a blocking thread (the proxy runtime has
+  one worker), the digest is capped at 64 MiB and cached per `(path, size, mtime)`, and `/sandbox/*`
+  connections skip it because their facade leaves carry no owner field.
+
 - **A session can be asked what it allows: `caps.sandbox.invalid`.** A local facade mount (no
   sidecar, no port, no token) answers two declared operations from the policy the session
   actually applied: `GET /` for the card (write roots, read-only roots, denied CLASSES, network
@@ -233,6 +251,22 @@ field.
   be JSON` instead of reaching GitHub. The cap is now the caller's — 4 KiB for the intent
   endpoints, 1 MiB for the relay — with a regression test that fails on the shared constant
   (measured before the fix: 4096 bytes relayed, 8196 truncated).
+
+- **The AppContainer DACL write no longer stalls where advapi32's inherited-ACE merge hangs.**
+  `set_dacl_kernel` went through advapi32's `SetSecurityInfo`, which consults ntmarta on every
+  write that carries an inheritable ACE to recompute the inherited merge - and that walk stalled
+  inside `NtClose` on `AppData\Local\Temp`, reproducing from a standalone probe with both DACL
+  flags on an idle machine, while the identical write through ntdll's `NtSetSecurityObject`
+  returned in 0.01 s. The write is now ntdll-only: no advapi, no ntmarta, no walk, with the same
+  security contract (protect flag on the descriptor for protected writes, recompute request for
+  normal ones, and the inherited-ACE merge over the DACL `GetNamedSecurityInfoW` returned). One
+  measured kernel side effect is handled rather than ignored: a parent DACL write with a new
+  inheritable ACE marks every descendant `PROTECTED` with stale inherited ACEs instead of
+  recomputing them, so `propagate_grant` snapshots which descendants were protected *before* the
+  write and skips only those - without that, the next session's propagation would skip the whole
+  workspace tree and the workload would lose access to every pre-existing descendant. A session
+  launched from a `%TEMP%` workspace now completes in 0.15 s instead of hanging before spawn;
+  `tests/run-tests.ps1 -Backend appcontainer` went from 1/12 to 12/12 on the affected scenarios.
 
 ## [0.6.0] - 2026-11-12
 

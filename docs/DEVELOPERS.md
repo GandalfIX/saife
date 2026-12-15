@@ -144,8 +144,18 @@ Every request — CONNECT, absolute-form plain HTTP, and the control plane — g
 through `decide()`: hard deny → learned deny → allow-list → block-list →
 prompt. Requests that need an interactive decision are coalesced per host (one
 dialog, many followers). The listener authenticates every request with the
-run token first; a wrong or missing credential is refused with `407` +
-`Proxy-Authenticate: Basic` and is **not** counted as a consultation.
+run token before any policy decision; a wrong or missing credential is refused
+with `407` + `Proxy-Authenticate: Basic` and is **not** counted as a
+consultation.
+
+The chain also records **which process held each proxied connection**
+(`socket_owner`): the exact four-tuple is matched in the kernel TCP table, the
+PID is resolved to its image path and the binary is hashed. It is evidence only
+— no decision reads it. The measurement runs on a connection that is not
+authenticated yet, so its cost is bounded on purpose: it happens on a blocking
+thread (the proxy runtime has one worker), the digest is capped at 64 MiB and
+cached per `(path, size, mtime)`, and `/sandbox/*` connections skip it because
+their facade leaves carry no owner field.
 
 Forwarded (absolute-form) requests are held to one request per connection, one
 head framing, a rewritten `Host`, no `Expect`, and an origin `407` is converted
