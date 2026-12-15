@@ -131,16 +131,22 @@ impl CredManStore {
 
 impl SecretStore for CredManStore {
     fn read(&self, target: &str) -> Result<Option<SecretValue>> {
-        let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
-        // SAFETY: `target` is a valid HSTRING for the call's duration;
-        // `credential` is a valid out-pointer. On success the callee allocates,
-        // and we free exactly that pointer below.
+        // The out-parameter starts UNINITIALISED, not null. `CredReadW` writes it
+        // on success and `assume_init` is the only read, so the pointer is never a
+        // null that a later deref could trust. Starting at `null_mut()` is what
+        // `rust/access-invalid-pointer` reports - correctly, since a null start is
+        // indistinguishable from a dangling pointer to the analysis, and a guard
+        // does not change that (docs/plans/2026-10-26-codeql-triage.md, C3).
+        let mut out = std::mem::MaybeUninit::<*mut CREDENTIALW>::uninit();
+        // SAFETY: `target` is a valid HSTRING for the call's duration and `out` is
+        // a valid out-pointer for exactly that type. On success the callee
+        // allocates, and we free exactly that pointer below.
         let result = unsafe {
             CredReadW(
                 &HSTRING::from(target),
                 CRED_TYPE_GENERIC,
                 None,
-                &mut credential,
+                out.as_mut_ptr(),
             )
         };
         match result {
@@ -152,9 +158,10 @@ impl SecretStore for CredManStore {
                 ));
             }
         }
-        // SAFETY: a successful `CredReadW` wrote one valid pointer, and the
-        // struct's blob pointer/size describe a buffer inside the same
-        // allocation. The bytes are copied before the allocation is freed.
+        // SAFETY: a successful `CredReadW` wrote one valid pointer (the only branch
+        // that reaches here), and the struct's blob pointer/size describe a buffer
+        // inside the same allocation. The bytes are copied before it is freed.
+        let credential = unsafe { out.assume_init() };
         let value = unsafe {
             let c = &*credential;
             let size = c.CredentialBlobSize as usize;
