@@ -100,7 +100,7 @@ class SinkRefusesRawValues(unittest.TestCase):
         self.assertEqual(code, 400)
 
     def test_an_absolute_path_argument_is_refused(self):
-        for token in ("C:\\Users\\marku\\.ssh\\id_ed25519", "/etc/passwd",
+        for token in ("C:\\Users\\example\\.ssh\\id_ed25519", "/etc/passwd",
                       "\\\\server\\share\\x", "c:/windows/win.ini"):
             with self.subTest(token=token), no_spawn(self), \
                     mock.patch.object(sidecar, "POLICY", policy()):
