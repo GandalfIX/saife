@@ -645,9 +645,15 @@ def main() -> int:
         print(f"sidecar[{mount}]: {problem}", file=sys.stderr)
     for name, route in routes.items():
         if not route["enabled"]:
+            # The credential's NAME is deliberately not logged. CodeQL is right to
+            # treat a value read from a route's `auth.secret` as sensitive: one
+            # refactor later the same expression is the value, and a log line is
+            # the cheapest place to leak it. The operator wrote the routes file, so
+            # the route name is enough to find the entry whose secret to store.
             print(
-                f"sidecar[{mount}]: route '{name}' disabled: "
-                f"no credential at saife/{namespace}/{route['auth'].get('secret')}",
+                f"sidecar[{mount}]: route '{name}' disabled: its credential is not "
+                f"stored; run `saife secret set {namespace} <NAME>` with the name "
+                f"from that route's auth.secret",
                 file=sys.stderr,
             )
 
