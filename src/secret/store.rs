@@ -157,11 +157,18 @@ impl SecretStore for CredManStore {
         // allocation. The bytes are copied before the allocation is freed.
         let value = unsafe {
             let c = &*credential;
-            let bytes =
-                std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-            let text = std::str::from_utf8(bytes).map_err(|_| {
-                anyhow::anyhow!("secret_store_not_utf8: {target} is not a UTF-8 string")
-            });
+            let size = c.CredentialBlobSize as usize;
+            // An empty blob can come back with a NULL pointer, and
+            // `from_raw_parts` requires a non-null pointer even when the length is
+            // zero. A stored-but-empty value is empty, not a fault.
+            let text = if size == 0 {
+                Ok("")
+            } else {
+                let bytes = std::slice::from_raw_parts(c.CredentialBlob, size);
+                std::str::from_utf8(bytes).map_err(|_| {
+                    anyhow::anyhow!("secret_store_not_utf8: {target} is not a UTF-8 string")
+                })
+            };
             CredFree(credential as *const std::ffi::c_void);
             text.map(|t| SecretValue::new(t.to_string()))
         }?;

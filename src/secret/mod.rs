@@ -91,9 +91,12 @@ pub fn resolve(
             }
             None => {
                 if std::env::var_os("SAIFE_DIAG").is_some() {
-                    let env_name = secret_env_name(&declared.name);
+                    // The derived environment-variable name is not printed: it is
+                    // built from the secret's name, and CodeQL classifies anything
+                    // derived from a secret as clear-text logging - a classification
+                    // worth keeping true by not printing the derivation at all.
                     eprintln!(
-                        "[saife] SAIFE_DIAG: plugin '{}' declares optional secret '{}' with no stored value; the sidecar will see no {env_name}",
+                        "[saife] SAIFE_DIAG: plugin '{}' declares optional secret '{}' with no stored value; the sidecar will see no value for it",
                         manifest.name, declared.name
                     );
                 }
