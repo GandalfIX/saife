@@ -6,14 +6,17 @@ follow `docs/design/versioning.md`: SemVer adapted to a containment product, whe
 a change that loosens a default is never a patch. While the project is 0.x, a
 minor release may break the profile schema; the error message names the fix.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-15
 
-Credentials the sandbox never holds: a Windows Credential Manager store, a value type that
-cannot be printed or serialised by accident, a redacted sidecar log, and an HTTP gateway that
-relays declared requests to declared origins with the credential attached host-side. The facade
-grew the two things a gateway needs — prefix declarations that carry the query string, and a
-curated allow-list of client fields — and still forwards no client credential and no framing
-field.
+Credentials the sandbox never holds, a policy the session can be asked about, and an audit trail
+that names the binary behind every proxied connection. The release adds a Windows Credential
+Manager store with two host-side gateways (`http-gateway`, `gh-gateway`), the
+`caps.sandbox.invalid` capability oracle, a per-session clipboard grant, a profile `env` map,
+agent-harness readiness in `saife setup --check-only`, and session-scoped allow/deny answers for
+a whole suffix. The facade grew the two things a gateway needs — prefix declarations that carry
+the query string, and a curated allow-list of client fields — and still forwards no client
+credential and no framing field. The AppContainer DACL write moved to ntdll, which removes a
+start-up stall on `%TEMP%` workspaces, and the test suite no longer listens on a LAN address.
 
 ### Added
 
@@ -143,6 +146,15 @@ field.
   rather than dropped, never as "allowed nothing". The long-standing `running` field is gone:
   nothing measured it and it always said `false`.
 
+- **Session network answers cover a whole suffix.** A "for this session" answer used to be
+  exact-host only; the dialog now offers `Allow`/`Deny for this session (*.{suffix})` beside the
+  permanent pair. The session memory stores a rule (`SessionAnswer { allow, suffix }`) keyed by
+  the host or by `*.{suffix}`, resolved deny-before-allow, exact host before suffix, longest
+  suffix wins. The audit names the rule: `scope=session` for a host answer,
+  `scope=session_suffix` for a suffix answer, and the decision leaf carries the `suffix` field.
+  Session answers stay launch-scoped: cleared by the next launch, never written to the learned
+  file.
+
 ### Security
 
 - **The three `serde_json` advisories and the `url` advisory are gone.** The lock pinned
@@ -231,6 +243,30 @@ field.
   loop cannot flood the chain. `status` is filterable (`status=404`) - it was written
   since P4.1 and never registered.
 
+- **A learned suffix entry resolves to the longest match.** Two covering entries in a profile's
+  learned host store were decided by `BTreeMap` order, so `example.com` could beat
+  `z.example.com` for `a.z.example.com`. The longest suffix now wins, as it already did in the
+  session memory. `matcher::matches_suffix` is the one suffix rule that the allow/deny matcher,
+  the learned store and the session memory call.
+
+- **An address literal gets no suffix buttons.** The network prompt offered `*.203.0.113.7` and
+  `*.2001:db8::1` labels for IP literals. `dialog_button_ids(host)` now returns eleven buttons
+  for a hostname and seven for an address: the four suffix buttons drop out, `once`, this-host
+  and `explain more` stay, and the default stays `Deny once`.
+
+- **The whole-crate mutation campaign closed, and the exclusion register was repaired.** Tests
+  from the campaign add the boundaries across audit, proxy, prompt, plugin, profile, docker,
+  runner and setup, and bound the test waits so a mutant fails instead of hanging the suite. On
+  `cargo-mutants` 27.1.0 three field-deletion survivors remain, all a tool limit (`exclude_re`
+  does not apply to `delete field ... from struct`). The register (`.cargo/mutants.toml`) had an
+  unescaped `||` that alternated with an empty branch and matched every mutant name, and
+  line:column anchors that had rotted; every entry now names a function or a file with a written
+  reason. Testability changed three shapes: `src/paths.rs` owns the Win32 path-key family for
+  `profile` and `net::mxc`; `plugin::proc` separates the process-tree walk (a pure function over
+  a snapshot) from the Win32 effect behind a `ProcOps` trait, so no test terminates a walked
+  list; and the civil-date inverse has one implementation. Scratch fixtures take a per-process
+  name, and `maintenance/` holds the host-repair scripts that left `tests/`.
+
 - **The test suite no longer listens on a non-loopback address.** The forward-path fixtures served
   their stand-in origin on the host's LAN address, and Windows Firewall asks once per executable
   *file* - so every rebuild (and every `cargo-mutants` copy of the tree) produced a new prompt, and
@@ -267,6 +303,70 @@ field.
   workspace tree and the workload would lose access to every pre-existing descendant. A session
   launched from a `%TEMP%` workspace now completes in 0.15 s instead of hanging before spawn;
   `tests/run-tests.ps1 -Backend appcontainer` went from 1/12 to 12/12 on the affected scenarios.
+
+### Behaviour changes
+
+- **`saife ps --json` returns a new shape.** The old object was
+  `{"session_id": "<sid>", "running": false}`; it is now
+  `{"schema": 1, "session_id": "<sid>", "sessions": [ ... ]}`, with each session read from its
+  `SESSION_START` leaf (write and read-only roots, denied classes, network posture, clipboard
+  posture, and an `error` key when the chain root cannot be read). The `running` field is gone:
+  nothing measured it and it was always `false`. A script that parses the old object must read
+  the `sessions` array. `saife ps` without `--json` still prints the newest session id; `--all`
+  lists every session.
+- **`saife setup --check-only` prints a new `Harnesses` section** for opencode and Claude Code,
+  and `--require <id>` turns that section into an exit-code gate: an absent, ungranted, shim-only
+  or profile-less install fails the command. Detection is read-only.
+- **The shipped `opencode` profile asks for `ui.clipboard: write` and sets `env.OPENCODE_PTY_BIN`
+  to a path that cannot be spawned.** A session launched with that profile can now replace the
+  clipboard (before it could not; a read grant stays refused), and OpenCode falls back to its
+  non-PTY shell path immediately instead of waiting up to 30 s per shell tool call.
+- **A session-scoped network answer can cover a suffix, and the prompt button order changed.**
+  A hostname dialog now has eleven buttons (`Allow`/`Deny for this session (*.{suffix})` added
+  beside the permanent pair); an IP literal has seven, because the suffix buttons drop out. The
+  learned store picks the longest covering suffix instead of the first in map order. A decision
+  leaf now carries `scope=session_suffix` and `suffix` for that answer; older chains still verify.
+- **The capability oracle is on by default: `caps.sandbox.invalid` on the session's local
+  facade.** `--no-capabilities` removes the mount. Under `--block-net` an mxc session binds the
+  listener it already had and keeps the `blocked` posture, so the mount costs no egress grant; the
+  AppContainer backend publishes no mount. Each of the first eight `GET /check` requests per
+  listener writes a `CAPABILITY_CHECK` leaf; later requests are summarised per window.
+- **A sidecar now receives request bodies up to 1 MiB and the curated client headers**
+  (`content-type`, `accept`, `accept-language`, `if-match`, `if-none-match`, `range`,
+  `x-atlassian-token`, `user-agent`) that it did not receive before. `authorization`, `cookie`,
+  `host`, `content-length` and `x-facade-token` still cannot reach it.
+- **A sidecar manifest operation path may use `*` only as its final character.** Two stars or a
+  star in the middle are refused at load instead of silently matching nothing or something else.
+- **New `SESSION_START` fields and audit leaves:** `net_posture`, `net_allow`, `ui_clipboard`, and
+  `socket_owner` on every CONNECT-family leaf. Older chains still verify. `saife audit show
+  --filter "ui_clipboard=write"` filters the clipboard posture.
+- **A profile may set the workload's environment with `env`**, merged across `extends` with the
+  child winning a collision; two parents that disagree on one name are a hard error. `PATH`,
+  `PYTHONPATH`, `SAIFE_SESSION_SID` and the four proxy variables stay session-owned and cannot be
+  set from a profile.
+
+### Notes
+
+- The arm64 archive is cross-built on an x64 host and has not been run on ARM hardware. Its PE
+  machine field is checked; the x64 archive is executed by the release probe.
+- No profile schema break: `schema_version` stays 1 and a 0.6.0 profile loads unchanged. `env` and
+  `ui.clipboard` are new optional keys; `ui.clipboard` defaults to `none`, which keeps today's
+  deny. The new `ps --json` object shape is a CLI contract change, not a profile one.
+- `ui.clipboard` accepts `none` and `write`; `read` and `all` are refused by name at launch. With
+  the job-object UI mask lifted, `GetClipboardData` still fails `ERROR_INVALID_HANDLE (6)` for the
+  container token, so a read grant cannot be honoured and is not shipped as a no-op.
+- The capability oracle answers from static rules only: `unlisted` carries
+  `reason: no_static_rule` and `scope: static_rules_only` and means the OS may still allow the
+  path. The endpoint never opens the path, so it cannot be used to test for existence, and an
+  operator or machine-policy deny is not confirmed.
+- The session suffix answer is launch-scoped: it is cleared by the next launch and never written
+  to the learned file. The suffix is the last two labels, with no public-suffix list, so
+  `example.co.uk` offers `*.co.uk` (documented in the USER-GUIDE and the ADR).
+- Secrets live in Windows Credential Manager under `saife/<plugin>/<NAME>`; `set` reads the value
+  from stdin so it never lands in argv or the shell history. `http-gateway` returns redirects
+  instead of following them. `gh-gateway`'s `api` verb is exempt from the `repos` allow-list it
+  cannot bound, and a `repo` field on `api` is refused because `gh api` has no `--repo` flag.
+- The binaries are unsigned. Signing stays a 1.0 gate; SmartScreen may warn on a first install.
 
 ## [0.6.0] - 2026-11-12
 
