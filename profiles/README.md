@@ -3,6 +3,14 @@
 Copy the one you need to `%USERPROFILE%\.saife\profiles\` and run
 `saife run --profile <name> --allow-cwd -- <command>`.
 
+Shipped here: `node.json`, `jvm.json` and `opencode.json` (the three a release bundle
+copies) plus `gradle-runner.json`, which is documented ahead of the runner. There is
+**no** `claude-code.json`: Claude Code's filesystem needs have not been measured on this
+host, so `saife setup` reports that harness as "this build ships none; author it" and
+`--require claude` fails until one exists. `opencode.json` is the starting point — it
+grants an agent's state directories and its provider hosts, and a Claude Code profile
+wants the same shape with `~/.claude` in place of opencode's directories.
+
 Paths use the variables the loader expands: `$CWD`, `$HOME`, `$USERPROFILE`,
 `$TEMP`, `$LOCALAPPDATA`, `$APPDATA`, `$JAVA_HOME`, `$SID`. (`$LOCALAPPDATA`/`$APPDATA` were
 added on 2026-10-23; before that the samples spelled `AppData/Local` out.

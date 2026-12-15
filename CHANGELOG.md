@@ -76,7 +76,20 @@ field.
   "ui_clipboard=write"`. `src/bin/clipboard-probe.exe` is the behavioral
   diagnostic; the live leg (`cargo test --features mxc-backend -- --ignored`)
   pins both outcomes.
-
+- **`saife setup --check-only` reports agent-harness launch readiness.** A new
+  `Harnesses` section detects opencode and Claude Code as *absent*, *shim only* (an npm
+  `.cmd`/`.ps1` is not a PE image, so it cannot be the workload), *installed but not
+  granted* (a real `.exe` the profile cannot see, which a run reports as `0x80070002`),
+  *runnable* — and for that one, whether a bare name resolves or only an absolute path
+  does — or *profile unusable*, which is its own verdict: a missing or unparsable profile
+  is not a grant gap, and reporting it as one sent a fresh machine's operator hunting a
+  policy mistake nobody made. The verdict names the file to copy (when the bundle ships
+  one) or to fix, `--require` carries that cause into the exit message, and every installed
+  copy is considered rather than the first, so a denied install no longer hides a granted
+  one. `--require <id>` turns the report into an exit-code gate for unattended setup; the
+  host-build gate runs before any host ACL is written. Detection is read-only: no install,
+  no network, no launch. The manifest lives in `src/harnesses.rs`; adding a harness is a
+  data change.
 - **A session can be asked what it allows: `caps.sandbox.invalid`.** A local facade mount (no
   sidecar, no port, no token) answers two declared operations from the policy the session
   actually applied: `GET /` for the card (write roots, read-only roots, denied CLASSES, network

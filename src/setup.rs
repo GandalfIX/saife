@@ -51,50 +51,74 @@ pub fn check_runtime() -> Result<()> {
 
 /// Called from `setup`: reports the feature matrix (`--check-only`) and/or
 /// applies the one-time drive-root grant (`--grant-drive-root`).
-pub fn check(check_only: bool, grant_drive_root: bool, enable_loopback: bool) -> Result<()> {
-    if grant_drive_root {
-        grant_drive_roots()?;
-        // After granting, fall through to the report so the user sees the
-        // resulting state.
-    } else if enable_loopback {
-        // Diagnostic: list the current loopback exempt list. The actual
-        // per-session SID does not exist yet (it is created at `saife run`
-        // time), so we cannot pre-register it here. Runtime registration is
-        // performed in `main.rs` after the AppContainer session is created;
-        // it succeeds only when elevated and degrades to block-net otherwise.
-        println!("[loopback] current LoopbackExempt list (CheckNetIsolation):");
-        let out = std::process::Command::new("CheckNetIsolation")
-            .args(["LoopbackExempt", "-s"])
-            .output();
-        match out {
-            Ok(o) => {
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                if !stdout.trim().is_empty() {
-                    print!("{stdout}");
+///
+/// The order here is a safety property, not style. The host gate answers whether
+/// any session can run at all, so it is settled before host ACLs are mutated and
+/// before `--require` can fail: the previous order let a missing harness mask an
+/// unsupported build, and let `--grant-drive-root` write ACLs on a host where the
+/// command then refused to run.
+pub fn check(
+    check_only: bool,
+    grant_drive_root: bool,
+    enable_loopback: bool,
+    require: &[String],
+) -> Result<()> {
+    let build = os_build_number()?;
+    let supported = build_supported(build);
+
+    if supported {
+        if grant_drive_root {
+            grant_drive_roots()?;
+            // Fall through to the report so the user sees the resulting state.
+        } else if enable_loopback {
+            // Diagnostic: list the current loopback exempt list. The actual
+            // per-session SID does not exist yet (it is created at `saife run`
+            // time), so we cannot pre-register it here. Runtime registration is
+            // performed in `main.rs` after the AppContainer session is created;
+            // it succeeds only when elevated and degrades to block-net otherwise.
+            println!("[loopback] current LoopbackExempt list (CheckNetIsolation):");
+            let out = std::process::Command::new("CheckNetIsolation")
+                .args(["LoopbackExempt", "-s"])
+                .output();
+            match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    if !stdout.trim().is_empty() {
+                        print!("{stdout}");
+                    }
+                    if !stderr.trim().is_empty() {
+                        eprint!("{stderr}");
+                    }
                 }
-                if !stderr.trim().is_empty() {
-                    eprint!("{stderr}");
+                Err(e) => {
+                    eprintln!("[loopback] CheckNetIsolation not available: {e}");
                 }
             }
-            Err(e) => {
-                eprintln!("[loopback] CheckNetIsolation not available: {e}");
-            }
+            println!("[loopback] loopback is registered automatically at runtime when");
+            println!("[loopback] `saife run` is invoked elevated. Unprivileged users");
+            println!("[loopback] need to either run elevated or use --block-net.");
+            // Fall through to the report.
+        } else if !check_only {
+            eprintln!(
+                "[saife] `setup` without --check-only, --grant-drive-root, or --enable-loopback is \
+                 not implemented in this slice."
+            );
         }
-        println!("[loopback] loopback is registered automatically at runtime when");
-        println!("[loopback] `saife run` is invoked elevated. Unprivileged users");
-        println!("[loopback] need to either run elevated or use --block-net.");
-        // Fall through to the report.
-    } else if !check_only {
-        eprintln!("[saife] `setup` without --check-only, --grant-drive-root, or --enable-loopback is not implemented in this slice.");
+    } else if grant_drive_root || enable_loopback {
+        // Refused loudly: the operator asked for a host change, and a silent skip
+        // would look like it worked.
+        eprintln!(
+            "[saife] --grant-drive-root/--enable-loopback not applied: host build {build} is below \
+             minimum {MIN_BUILD}"
+        );
     }
 
-    let build = os_build_number()?;
     println!("Windows build number      : {build}");
     println!("Minimum supported build   : {MIN_BUILD} (Windows 10 1709)");
     println!(
         "AppContainer + RuleSet     : {}",
-        if build_supported(build) { "available" } else { "MISSING" }
+        if supported { "available" } else { "MISSING" }
     );
     println!("Job Object                 : available (always, Win9x+)");
     for line in network_report_lines(build) { println!("{line}"); }
@@ -109,10 +133,38 @@ pub fn check(check_only: bool, grant_drive_root: bool, enable_loopback: bool) ->
         }
     );
 
-    if !build_supported(build) {
+    if !supported {
         bail!("host build {build} is below minimum {MIN_BUILD} (AppContainer RuleSet unavailable)");
     }
-    Ok(())
+
+    print_harness_report(require)
+}
+
+/// `setup`'s harness section: detection only, no install and no launch.
+///
+/// `--require` turns the report into a gate for unattended setup: after the
+/// report, a named harness that is absent, shim-only, or not granted fails the
+/// command. Detection is read-only and lives in [`crate::harnesses`].
+fn print_harness_report(require: &[String]) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let reports = crate::harnesses::reports(&cwd);
+    // The name column is derived, not fixed: a longer id than today's widest would
+    // shift every colon and leave the remedy lines under the wrong column.
+    let width = crate::harnesses::HARNESSES
+        .iter()
+        .map(|harness| harness.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let indent = " ".repeat(2 + width + 2);
+    println!("Harnesses (launch readiness):");
+    for report in &reports {
+        println!("  {:<width$}: {}", report.name, report.headline);
+        if let Some(remedy) = &report.remedy {
+            println!("{indent}{remedy}");
+        }
+    }
+    crate::harnesses::require(&reports, require)
 }
 
 /// Network-posture report lines (setup --check-only). Extracted so the
