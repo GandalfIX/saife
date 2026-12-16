@@ -6,6 +6,15 @@ follow `docs/design/versioning.md`: SemVer adapted to a containment product, whe
 a change that loosens a default is never a patch. While the project is 0.x, a
 minor release may break the profile schema; the error message names the fix.
 
+## [Unreleased]
+
+### Fixed
+
+- **Sidecar environments keep `%PROGRAMDATA%`.** Windows OpenSSH resolves its system
+  config and machine known-hosts store through that variable; with it undefined,
+  `ssh.exe` exits 255 and writes nothing to stderr, so the ssh-gateway plugin failed
+  with a bare `ssh exit 255:`.
+
 ## [0.7.0] - 2026-12-15
 
 Credentials the sandbox never holds, a policy the session can be asked about, and an audit trail
