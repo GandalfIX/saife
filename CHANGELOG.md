@@ -6,7 +6,11 @@ follow `docs/design/versioning.md`: SemVer adapted to a containment product, whe
 a change that loosens a default is never a patch. While the project is 0.x, a
 minor release may break the profile schema; the error message names the fix.
 
-## [Unreleased]
+## [0.7.1] - 2026-12-16
+
+A patch release: the ssh-gateway plugin now works from a sandbox session on Windows,
+because plugin sidecars keep `%PROGRAMDATA%` in their environment. No profile schema, CLI
+or audit format change.
 
 ### Fixed
 
@@ -14,6 +18,12 @@ minor release may break the profile schema; the error message names the fix.
   config and machine known-hosts store through that variable; with it undefined,
   `ssh.exe` exits 255 and writes nothing to stderr, so the ssh-gateway plugin failed
   with a bare `ssh exit 255:`.
+
+### Notes
+
+- The arm64 archive is cross-built on an x64 host and has not been run on ARM hardware. Its PE
+  machine field is checked; the x64 archive is executed by the release probe.
+- No profile schema break: `schema_version` stays 1 and a 0.7.0 profile loads unchanged.
 
 ## [0.7.0] - 2026-12-15
 
