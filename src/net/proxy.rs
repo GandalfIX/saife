@@ -496,10 +496,27 @@ fn emit_facade(
     disposition: &str,
     reason: Option<&str>,
     status: Option<u16>,
+    req_id: Option<u64>,
+) -> Result<()> {
+    emit_facade_meta(writer, mount, path, disposition, reason, status, req_id, None, None)
+}
+
+/// `emit_facade` plus the MCP request metadata (`Mcp-Method`, `Mcp-Name`) a
+/// Streamable HTTP POST carries in its headers. The body is never read for it.
+#[allow(clippy::too_many_arguments)]
+fn emit_facade_meta(
+    writer: &AuditWriter,
+    mount: &str,
+    path: Option<&str>,
+    disposition: &str,
+    reason: Option<&str>,
+    status: Option<u16>,
     // M8: the request this leaf belongs to, exactly as the CONNECT leaves carry
     // it - one facade request is one connection, so the id groups a pair the
     // same way.
     req_id: Option<u64>,
+    mcp_method: Option<&str>,
+    mcp_name: Option<&str>,
 ) -> Result<()> {
     use serde_json::{Map, json};
     let mut e = Map::new();
@@ -514,6 +531,14 @@ fn emit_facade(
     // nowhere else in the chain - without it every plugin refusal read "allow".
     if let Some(code) = status {
         e.insert("status".into(), json!(code));
+    }
+    // Which MCP tool a POST named, as the client itself declared it in the
+    // metadata headers. Without these every MCP call is one opaque leaf per POST.
+    if let Some(method) = mcp_method {
+        e.insert("mcp_method".into(), json!(method));
+    }
+    if let Some(name) = mcp_name {
+        e.insert("mcp_name".into(), json!(name));
     }
     writer.append(e)?;
     Ok(())
@@ -3649,7 +3674,7 @@ fn facade_action(
 /// `transfer-encoding` and `x-facade-token` are absent by construction, so no
 /// client can smuggle a credential to the sidecar, forge its token, or re-frame a
 /// body the supervisor already framed.
-const FACADE_FORWARDED_FIELDS: [&str; 8] = [
+const FACADE_FORWARDED_FIELDS: [&str; 13] = [
     "content-type",
     "accept",
     "accept-language",
@@ -3658,41 +3683,93 @@ const FACADE_FORWARDED_FIELDS: [&str; 8] = [
     "range",
     "x-atlassian-token",
     "user-agent",
+    // Streamable HTTP MCP request metadata. The binding requires the MCP server
+    // to see these on every POST and to reject a missing or mismatched one with
+    // `400 HeaderMismatch`; a relay that dropped them would make every MCP call
+    // through the facade fail inside the server, not in the sandbox.
+    "mcp-protocol-version",
+    "mcp-method",
+    "mcp-name",
+    "mcp-session-id",
+    "last-event-id",
 ];
+
+/// Field-name prefixes forwarded as a family: `Mcp-Param-<Name>` carries a tool
+/// parameter that the tool schema marked with `x-mcp-header`.
+const FACADE_FORWARDED_PREFIXES: [&str; 1] = ["mcp-param-"];
+
+/// Whether a lowercased field name is a `<prefix><suffix>` member of a forwarded
+/// family. The suffix is a parameter name, so it is a bounded HTTP token: letters,
+/// digits and `-` only.
+fn facade_forwarded_prefix_match(name_lower: &str) -> bool {
+    FACADE_FORWARDED_PREFIXES.iter().any(|prefix| {
+        name_lower.strip_prefix(prefix).is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix.len() <= 64
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    })
+}
 
 /// At most this many bytes of forwarded field names and values.
 const MAX_FACADE_HEADER_BYTES: usize = 4 * 1024;
 
-/// The allow-listed fields of one client head, lowercased and trimmed.
+/// The allow-listed fields of one client head, trimmed.
 ///
 /// One occurrence per field: a duplicated `Content-Type` is a request the sidecar
 /// would have to resolve, and two readings of one head is the smuggling shape this
 /// listener refuses everywhere else.
+///
+/// The field NAME keeps the client's spelling. Matching is case-insensitive (HTTP
+/// field names are), but `Mcp-Param-<Name>` embeds a parameter name in the field
+/// name, and a server that compares that part exactly must still find it.
 fn facade_forwarded_headers(head: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     let mut budget = MAX_FACADE_HEADER_BYTES;
     for line in head.split("\r\n").skip(1) {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        let name = name.to_ascii_lowercase();
-        if !FACADE_FORWARDED_FIELDS.contains(&name.as_str()) {
+        let name = name.trim();
+        let canonical = name.to_ascii_lowercase();
+        if !FACADE_FORWARDED_FIELDS.contains(&canonical.as_str())
+            && !facade_forwarded_prefix_match(&canonical)
+        {
             continue;
         }
-        if out.iter().any(|(seen, _)| *seen == name) {
+        if seen.contains(&canonical) {
             continue;
         }
         let value = value.trim();
         if value.is_empty() {
             continue;
         }
-        if name.len() + value.len() > budget {
+        if canonical.len() + value.len() > budget {
             break;
         }
-        budget -= name.len() + value.len();
-        out.push((name, value.to_string()));
+        budget -= canonical.len() + value.len();
+        seen.push(canonical);
+        out.push((name.to_string(), value.to_string()));
     }
     out
+}
+
+/// The MCP request metadata a facade leaf records, when the client sent it.
+///
+/// The Streamable HTTP binding mirrors the JSON-RPC `method` and `name` into the
+/// `Mcp-Method` and `Mcp-Name` headers, so the supervisor can record WHICH tool a
+/// POST called without reading or storing the body.
+fn facade_mcp_meta(headers: &[(String, String)]) -> (Option<String>, Option<String>) {
+    let find = |want: &str| {
+        headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(want))
+            .map(|(_, value)| value.clone())
+    };
+    (find("mcp-method"), find("mcp-name"))
 }
 
 /// Relay one request to a plugin sidecar and stream the answer back verbatim.
@@ -3727,11 +3804,12 @@ async fn relay_facade(
     // "what was asked for"; the wire carries what the manifest declared.
     audit_path: &str,
 ) -> Result<()> {
+    let (mcp_method, mcp_name) = facade_mcp_meta(headers);
     let mut upstream = match TcpStream::connect(("127.0.0.1", target.port)).await {
         Ok(stream) => stream,
         Err(_) => {
             // Leaf before response, the rule every deny path here follows.
-            let _ = emit_facade(
+            let _ = emit_facade_meta(
                 writer,
                 mount,
                 Some(audit_path),
@@ -3739,6 +3817,8 @@ async fn relay_facade(
                 Some("facade_sidecar_unreachable"),
                 None,
                 req_id,
+                mcp_method.as_deref(),
+                mcp_name.as_deref(),
             );
             write_response(
                 sock,
@@ -3768,7 +3848,7 @@ async fn relay_facade(
     }
     request.push_str("\r\n");
     if upstream.write_all(request.as_bytes()).await.is_err() {
-        let _ = emit_facade(
+        let _ = emit_facade_meta(
             writer,
             mount,
             Some(audit_path),
@@ -3776,11 +3856,13 @@ async fn relay_facade(
             Some("facade_sidecar_write_failed"),
             None,
             req_id,
+            mcp_method.as_deref(),
+            mcp_name.as_deref(),
         );
         return Ok(());
     }
     if !body.is_empty() && upstream.write_all(body).await.is_err() {
-        let _ = emit_facade(
+        let _ = emit_facade_meta(
             writer,
             mount,
             Some(audit_path),
@@ -3788,6 +3870,8 @@ async fn relay_facade(
             Some("facade_sidecar_write_failed"),
             None,
             req_id,
+            mcp_method.as_deref(),
+            mcp_name.as_deref(),
         );
         return Ok(());
     }
@@ -3812,7 +3896,7 @@ async fn relay_facade(
         }
     }
     if status.is_none() {
-        let _ = emit_facade(
+        let _ = emit_facade_meta(
             writer,
             mount,
             Some(audit_path),
@@ -3820,9 +3904,11 @@ async fn relay_facade(
             Some("facade_sidecar_response_unparsable"),
             None,
             req_id,
+            mcp_method.as_deref(),
+            mcp_name.as_deref(),
         );
     } else {
-        let _ = emit_facade(
+        let _ = emit_facade_meta(
             writer,
             mount,
             Some(audit_path),
@@ -3830,6 +3916,8 @@ async fn relay_facade(
             None,
             status,
             req_id,
+            mcp_method.as_deref(),
+            mcp_name.as_deref(),
         );
     }
     if !head.is_empty() && sock.write_all(&head).await.is_err() {

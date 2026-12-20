@@ -279,3 +279,32 @@ mount through the proxy) as a separate slice.
   through `HTTP_PROXY` from an agent inside the session.
 - One real stdio server of each era behind the bridge: a 2026-07-28 server (no
   handshake) and a 2025-11-25 server (`initialize` + `Mcp-Session-Id`).
+
+## 4. What the first implementation changed
+
+- **An `http` entry has a `path` key (default `/mcp`).** D-5's policy example omitted
+  it; the upstream's endpoint path is a property of the server (FastMCP serves `/mcp`,
+  others do not), so the entry names it.
+- **The bridge answers the workload with `application/json` only and never opens an
+  SSE response.** A JSON body is a valid Streamable HTTP answer to a request. S4's
+  "closing an SSE request stream sends `notifications/cancelled`" is therefore pinned
+  as: a client that closes its socket before the reply sends `notifications/cancelled`
+  to the upstream (and a request past `timeout_s` does the same).
+- **The legacy handshake is done once, by the bridge, at startup.** A legacy agent's
+  own `initialize` is answered from the stored result and its
+  `notifications/initialized` is acknowledged without forwarding, so the upstream
+  session is opened exactly once. A legacy HTTP upstream gets the bridge's own
+  `Mcp-Session-Id` and negotiated `MCP-Protocol-Version`; the client's values of both
+  headers are not forwarded.
+- **The supervisor's `SIDECAR_SECRET_<NAME>` still wins over Credential Manager** when
+  it is set (the existing plugin convention); with `secrets: []` in the manifest it is
+  unset in practice, and the policy's per-entry credential is the one read.
+- **The manifest's health budget is 60 s**, not the 15 s the other plugins use:
+  starting an `npx` upstream for the first time can take longer than 15 s.
+- **An `Mcp-Param-*` field past the header byte budget stops the forwarding loop**, so
+  every later field is dropped with it. "Dropped, not truncated" holds; the head order
+  is what the relay keeps.
+- **`GET /status` is reachable without the facade token** (the health gate polls it, as
+  with the existing plugins); it carries entry names, states and nothing else.
+- `GET /servers` answers sorted entry names only; the README and the shipped skill
+  state the failure vocabulary and draw names from `/servers`, never from a list.

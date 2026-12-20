@@ -6311,8 +6311,10 @@
         assert_eq!(
             forwarded,
             vec![
-                ("content-type".to_string(), "application/json".to_string()),
-                ("accept".to_string(), "*/*".to_string()),
+                // The client's spelling travels: `Mcp-Param-<Name>` embeds a
+                // parameter name in the field name, so lowercasing is not free.
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Accept".to_string(), "*/*".to_string()),
             ]
         );
         let rendered = format!("{forwarded:?}");
@@ -6322,6 +6324,89 @@
                 "{forbidden} must never reach the sidecar: {rendered}"
             );
         }
+    }
+
+    /// The Streamable HTTP metadata headers reach the sidecar, the credential
+    /// fields stay behind, and a `Mcp-Param-<Name>` field keeps its spelling.
+    #[test]
+    fn mcp_metadata_headers_are_forwarded_and_credentials_still_are_not() {
+        let head = "POST http://mcp.sandbox.invalid/mcp/jira HTTP/1.1\r\n\
+                    Host: mcp.sandbox.invalid\r\n\
+                    Content-Type: application/json\r\n\
+                    Accept: application/json, text/event-stream\r\n\
+                    MCP-Protocol-Version: 2026-07-28\r\n\
+                    Mcp-Method: tools/call\r\n\
+                    Mcp-Name: create_issue\r\n\
+                    Mcp-Param-Region: eu-west-1\r\n\
+                    Mcp-Session-Id: sess-1\r\n\
+                    Last-Event-ID: 7\r\n\
+                    Authorization: Bearer smuggl...\r\n\
+                    Cookie: session=abc\r\n\
+                    X-Facade-Token: forged-token\r\n\
+                    \r\n";
+        let forwarded = facade_forwarded_headers(head);
+        let names: Vec<&str> = forwarded.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Content-Type",
+                "Accept",
+                "MCP-Protocol-Version",
+                "Mcp-Method",
+                "Mcp-Name",
+                "Mcp-Param-Region",
+                "Mcp-Session-Id",
+                "Last-Event-ID",
+            ]
+        );
+        let region = forwarded
+            .iter()
+            .find(|(n, _)| n == "Mcp-Param-Region")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(region, Some("eu-west-1"));
+        let rendered = format!("{forwarded:?}");
+        for forbidden in ["smuggled", "session=abc", "forged-token"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "{forbidden} must never reach the sidecar: {rendered}"
+            );
+        }
+    }
+
+    /// A `Mcp-Param-` field over the byte budget is dropped, not truncated, and
+    /// nothing after it rides along either: a cut value would reach the MCP
+    /// server as a wrong parameter.
+    #[test]
+    fn an_mcp_param_field_past_the_header_budget_is_dropped_not_truncated() {
+        let long = "x".repeat(MAX_FACADE_HEADER_BYTES + 10);
+        let head = format!(
+            "POST http://mcp.sandbox.invalid/mcp/a HTTP/1.1\r\n\
+             Content-Type: application/json\r\n\
+             Mcp-Param-Big: {long}\r\n\
+             Mcp-Session-Id: after-the-budget\r\n\
+             \r\n"
+        );
+        let forwarded = facade_forwarded_headers(&head);
+        assert_eq!(forwarded.len(), 1, "{forwarded:?}");
+        assert_eq!(forwarded[0].0, "Content-Type");
+    }
+
+    /// The audit leaf's MCP metadata comes from the two request headers only.
+    #[test]
+    fn the_facade_leaf_metadata_comes_from_the_mcp_headers() {
+        let headers = vec![
+            ("Mcp-Method".to_string(), "tools/call".to_string()),
+            ("Mcp-Name".to_string(), "create_issue".to_string()),
+        ];
+        assert_eq!(
+            facade_mcp_meta(&headers),
+            (
+                Some("tools/call".to_string()),
+                Some("create_issue".to_string())
+            )
+        );
+        let plain = vec![("Content-Type".to_string(), "application/json".to_string())];
+        assert_eq!(facade_mcp_meta(&plain), (None, None));
     }
 
     /// End to end: a prefix-declared POST arrives with its method, query, body and
@@ -6365,8 +6450,8 @@
             "the sidecar must receive the method AND the query: {head}"
         );
         assert!(
-            head.contains("content-type: application/json"),
-            "an allow-listed field must reach the sidecar: {head}"
+            head.contains("Content-Type: application/json"),
+            "an allow-listed field must reach the sidecar in the client's spelling: {head}"
         );
         assert!(
             !head.contains("smuggled-credential") && !head.contains("session=abc"),
@@ -6381,6 +6466,66 @@
         assert!(
             text.contains("/rest/api/3/issue?notify=true"),
             "the audit must record the requested path: {text}"
+        );
+    }
+
+    /// An MCP `POST /mcp/<entry>` relays under a prefix declaration, carries
+    /// its metadata headers to the sidecar and names the tool in the audit leaf.
+    #[test]
+    fn an_mcp_post_reaches_the_sidecar_with_its_metadata_and_the_leaf_names_the_tool() {
+        use crate::plugin::Operation;
+        let (sidecar_port, seen) = fake_sidecar_with_body("ok");
+        let (dialog, _calls) = recording_dialog(Ok(deny_once_result()));
+        let t = t36_setup("facade-mcp-relay", &[], &[], dialog);
+        let mut target = facade_target("mcp", sidecar_port, "facadetoken");
+        target.operations = vec![Operation {
+            method: "POST".into(),
+            path: "/mcp/*".into(),
+        }];
+        t.handle.ctx.facade.insert(target).unwrap();
+
+        let request = format!(
+            "POST http://mcp.sandbox.invalid/mcp/jira HTTP/1.1\r\n\
+             {}Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Mcp-Method: tools/call\r\n\
+             Mcp-Name: create_issue\r\n\
+             Mcp-Param-Region: eu-west-1\r\n\
+             Authorization: Bearer smuggled-credential\r\n\
+             Content-Length: 2\r\n\
+             \r\n\
+             {{}}",
+            auth_header()
+        );
+        let resp = exchange(t.port, &request);
+        assert!(resp.starts_with("HTTP/1.0 200"), "must relay: {resp}");
+
+        let heads = seen.lock().unwrap().clone();
+        let head = heads.first().expect("the sidecar must see the request");
+        assert!(
+            head.starts_with("POST /mcp/jira HTTP/1.0\r\n"),
+            "the sidecar must receive the method and the entry path: {head}"
+        );
+        for line in [
+            "Mcp-Method: tools/call\r\n",
+            "Mcp-Name: create_issue\r\n",
+            "Mcp-Param-Region: eu-west-1\r\n",
+        ] {
+            assert!(head.contains(line), "{line:?} must reach the sidecar: {head}");
+        }
+        assert!(
+            !head.contains("smuggled-credential"),
+            "the client's credential must not reach the deputy: {head}"
+        );
+
+        let text = std::fs::read_to_string(crate::audit::audit_log_path(&t.sid)).unwrap();
+        assert!(
+            text.contains("\"mcp_method\":\"tools/call\""),
+            "the leaf must name the MCP method: {text}"
+        );
+        assert!(
+            text.contains("\"mcp_name\":\"create_issue\""),
+            "the leaf must name the MCP tool: {text}"
         );
     }
 
