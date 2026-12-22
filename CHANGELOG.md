@@ -6,6 +6,54 @@ follow `docs/design/versioning.md`: SemVer adapted to a containment product, whe
 a change that loosens a default is never a patch. While the project is 0.x, a
 minor release may break the profile schema; the error message names the fix.
 
+## [0.8.0] - 2026-12-23
+
+A new host-side capability: one `mcp` plugin hosts several MCP servers for a session
+behind the facade, every entry with its own credential, and the relay carries the MCP
+request metadata to the server and into the audit leaf. No profile schema, CLI or audit
+format break.
+
+### Added
+
+- **`mcp` plugin — many MCP servers behind one mount.** One installed plugin (mount
+  `mcp`) serves every MCP server of the session's policy file at
+  `http://mcp.sandbox.invalid/mcp/<entry>`, and `GET /servers` lists the session's entry
+  names. Two upstream transports per entry: a `stdio` child process (JSON-RPC
+  multiplexed by id) or a local Streamable HTTP server the sidecar starts on a free
+  loopback port (`{port}` in its command, endpoint `path`, default `/mcp`). All children
+  live in the sidecar's job object. The policy key set is closed and any problem refuses
+  the whole policy: the sidecar refuses to start (`policy_unusable`, exit 2), naming the
+  resolved path and the first problem.
+- **Per-entry credentials and per-session server sets.** Each entry names its own
+  credential (`credential` + `credential_env`); the sidecar reads `saife/mcp/<NAME>` from
+  Credential Manager and gives only that value to that entry's child environment.
+  `--plugin-config mcp.policy_file=<path>` selects the policy per session, so one
+  install serves sessions with disjoint server sets, or the same server type with
+  different users (`jira-a`, `jira-b` in one session: two processes, two tokens, two
+  URLs).
+- **Both MCP protocol eras behind one URL.** The bridge detects the upstream revision at
+  startup (a `server/discover` probe on stdio; a modern probe on HTTP) and performs the
+  legacy `initialize` handshake itself once, so a 2025-11-25-era agent and a 2026-07-28
+  agent both work; a legacy agent's `initialize` is answered from the stored result.
+- **Relay: MCP request metadata headers and audit fields.** The facade relay forwards
+  `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Session-Id`, `Last-Event-ID`
+  and the `Mcp-Param-*` family with the client's field-name spelling preserved, and the
+  FACADE audit leaf records `mcp_method` and `mcp_name` when the client sent them.
+  Credentials and framing fields stay refused.
+- **CI** runs the plugin's Python suite (23 tests: policy refusal paths, two entries in
+  one sidecar, credential isolation, stdio multiplexing, cancellation, both eras).
+
+### Notes
+
+- The `mcp` plugin is not bundled in the release archive; install it into
+  `%USERPROFILE%\.saife\plugins\mcp\` (as `ssh-gateway` is) and write a policy file
+  under `%USERPROFILE%\.saife\mcp\`.
+- The bridge answers the workload with `application/json` only (no SSE response) and
+  replies to a client that closes before the reply with an upstream
+  `notifications/cancelled`.
+- The arm64 archive is cross-built on an x64 host and has not been run on ARM hardware.
+- No profile schema break: `schema_version` stays 1 and a 0.7.1 profile loads unchanged.
+
 ## [0.7.1] - 2026-12-16
 
 A patch release: the ssh-gateway plugin now works from a sandbox session on Windows,
