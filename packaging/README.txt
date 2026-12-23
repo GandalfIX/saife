@@ -99,6 +99,18 @@ Running something
   .\saife.exe run --profile node --allow-cwd -- cmd /c "npm install"
   .\saife.exe run --allow-cwd --block-net -- powershell -NoProfile -Command "Get-Date"
 
+  A profile can carry the options a repeated launch would otherwise retype -
+  the plugin, its policy file, the loopback opt-in - and the workload command,
+  in a top-level "launch" section.  Then one name is the whole run:
+
+      .\saife.exe run --profile <name>            (the profile names the command)
+
+  Keys: command, plugins, plugin_config, allow_host_loopback, allow_lan,
+  runner, no_capabilities, no_interactive, audit_strict.  The section is
+  honoured only when the profile sits in %USERPROFILE%\.saife\profiles; a
+  profile at any other path that carries one is refused.  CLI flags still
+  layer on top.  Details: docs/USER-GUIDE.md in the repository, section 5.0a.
+
   Windows batch shims (npm, npx, gradle, mvn) need cmd /c "..." because the
   launcher does not apply PATHEXT.
 

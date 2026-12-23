@@ -631,3 +631,61 @@ the same accepted downgrade. Two exceptions worth naming:
 - `--block-net` and `--allow-host-loopback` are mutually exclusive: a session with no proxy has
   no network session whose loopback could be opened, and `saife run` refuses the combination.
 
+## How do I stop retyping the same long `saife run` line?
+
+**Symptom.** Every launch repeats the same five options:
+
+```powershell
+saife run --profile opencode --plugin mcp `
+  --plugin-config mcp.policy_file=%USERPROFILE%\.saife\mcp\blender-mcp.json `
+  --allow-host-loopback -- opencode --standalone
+```
+
+**Fix.** Put the launch into the profile's `launch` section. The profile lives in
+`%USERPROFILE%\.saife\profiles\`, the section names the plugin, its policy
+file, the option and the command:
+
+```json
+{
+  "meta": { "name": "blender-opencode", "version": "1.0.0", "schema_version": 1 },
+  "extends": ["opencode"],
+  "launch": {
+    "command": ["opencode", "--standalone"],
+    "plugins": ["mcp"],
+    "plugin_config": { "mcp": { "policy_file": "$USERPROFILE/.saife/mcp/blender-mcp.json" } },
+    "allow_host_loopback": true
+  }
+}
+```
+
+and the whole launch is:
+
+```powershell
+saife run --profile blender-opencode
+```
+
+What to know before you move options there:
+
+- **The `launch` section works only inside `%USERPROFILE%\.saife\profiles\`.**
+  A profile at any other path — a sample in a repository, a file in a clone —
+  that carries one is refused with `launch section in <path> is refused: a
+  launch section is honoured only inside ...`. That is deliberate: a cloned
+  repository must not gain host-side plugin code or wider reach by being
+  launched. Copy the file into the store, or keep the options on the command
+  line.
+- **The command line still wins.** `--plugin` appends, `--plugin-config` for
+  the same key replaces the profile value, a boolean flag ORs with the profile,
+  and words after `--` replace `launch.command` whole.
+- **`--expose-credential`, `--plugin-dir` and `--backend` stay on the command
+  line** — an exposure is a loud per-session decision, and the other two
+  describe host code and host state.
+- **`saife profile show <name> --expanded`** prints the resolved launch section
+  (expanded variables, merged `extends`) before a session starts. An unknown
+  key, or an empty command with no `launch.command`, fails there with the
+  message you would see at run time.
+- The session's audit root records `launch_profile: <name>` when the profile
+  supplied a launch option, so `saife audit show <sid> --json` tells a stored
+  launch from a typed command line.
+
+Details and the merge rules across `extends`: `docs/USER-GUIDE.md` §5.0a.
+

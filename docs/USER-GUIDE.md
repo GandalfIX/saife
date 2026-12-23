@@ -24,6 +24,9 @@ A run gets **only what you grant it**:
   `--block-net` refuses everything.
 - **Everything is audited**: each run writes a hash-chained, signed log you can
   inspect afterwards (`saife audit show|verify`).
+- **A profile carries the policy — and the launch**: grants, network, limits, and
+  optionally a `launch` section with the plugin, the options and the command.
+  A repeated run is then one name, `saife run --profile <name>` (§5.0a).
 
 The program you run is unchanged; it just cannot reach anything you did not
 grant.
@@ -109,6 +112,10 @@ An agent that only needs local work gets no network at all:
 ```powershell
 saife run --allow-cwd --block-net -- opencode
 ```
+
+A launch you repeat belongs in a profile rather than in your shell history: the
+profile's `launch` section carries the plugin, the options and the command, so
+`saife run --profile <name>` is the whole run. See §5.0a.
 
 Two hard limits worth knowing before you put an agent behind this:
 
@@ -655,6 +662,11 @@ A plugin is a directory with a manifest:
 root, searched **before** the global one, in the order given (repeatable). The
 first root that holds the name wins; a later copy is shadowed, never merged.
 
+`--plugin` and `--plugin-config` can also live in the profile's `launch` section
+(§5.0a), so a repeated launch that needs a sidecar does not retype the plugin and
+its policy file: the profile names both, and a `--plugin-config` on the command
+line still overrides a key of the same name.
+
 **Nothing inside a workspace is discovered automatically.** A cloned repository
 must not gain host-side code execution from the act of running `saife run` in
 it, so repo-local plugins are usable only when you name the directory:
@@ -1049,6 +1061,9 @@ An agent-facing skill and a one-command shim live in
 | `this build was made with --no-default-features ... falling back` | the binary was built without the default backend | rebuild without `--no-default-features` |
 | `audit verify` says `INCOMPLETE` | the session did not end cleanly | expected after a kill; the leaves are still valid evidence |
 | PowerShell prints `InitializeDefaultDrives ... provider "FileSystem"` | PS 5.1 startup noise in the container's filesystem view | ignore |
+| `no command: pass the workload after -- ... or set launch.command` | no CLI command and no profile `launch.command` (exit 2) | pass `-- <command>`, or add `launch.command` to the profile |
+| `launch section in <path> is refused ... only inside ...profiles` | a profile with a `launch` section sits outside `%USERPROFILE%\.saife\profiles\` | copy the file into the store, or pass the options on the command line |
+| `--allow-host-loopback needs a network session` (exit 2) | `launch.allow_host_loopback: true` with `network.block_net: true` / `profile: "none"` | drop one; a blocked session has no listener to open loopback on |
 
 ---
 

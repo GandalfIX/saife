@@ -15,6 +15,7 @@ command**, **what you should see**, and **if it fails**. The *why* lives in
 | build only part of a monorepo | [R7](#r7-build-only-part-of-a-monorepo) |
 | find out why a session failed | [R8](#r8-find-out-why-a-session-failed) |
 | clean up after a session | [R9](#r9-clean-up-after-a-session) |
+| run the same launch from a profile | [R10](#r10-run-the-same-launch-from-a-profile) |
 
 ---
 
@@ -286,3 +287,47 @@ session is a containment bug rather than clutter: report it with the container's
 **Why it matters:** slots carry a shared cache volume (`saife-runner-cache`) and a session's
 grants are restored on exit — but a container, a firewall rule or a junction is not something the
 supervisor can know about, so the cleanup is yours to finish.
+
+---
+
+## R10 · Run the same launch from a profile
+
+**Needs:** the profile in `%USERPROFILE%\.saife\profiles\` — the `launch` section is honoured
+only there. The plugin it names must be installed (`--plugin` would load it) and the policy file
+it points at must exist.
+
+```powershell
+saife run --profile blender-opencode
+```
+
+with `blender-opencode.json`:
+
+```json
+{
+  "meta": { "name": "blender-opencode", "version": "1.0.0", "schema_version": 1 },
+  "extends": ["opencode"],
+  "launch": {
+    "command": ["opencode", "--standalone"],
+    "plugins": ["mcp"],
+    "plugin_config": { "mcp": { "policy_file": "$USERPROFILE/.saife/mcp/blender-mcp.json" } },
+    "allow_host_loopback": true
+  }
+}
+```
+
+**You should see** the same session as the five-flag command line: the
+`[saife] plugin 'mcp': mcp.policy_file = ...` line, the loopback warning, the workload's output
+and the guardrail proof line. `saife profile show blender-opencode --expanded` prints the
+resolved command, plugins and policy path first.
+
+**If it fails:**
+
+| symptom | meaning |
+|---|---|
+| `launch section in <path> is refused ... only inside ...profiles` | the file is not in the store — copy it there; this keeps a cloned repository from adding host-side plugins |
+| `no command: pass the workload after -- ... or set launch.command` | the profile has no `launch.command` and the command line gave none |
+| `--allow-host-loopback needs a network session` | `launch.allow_host_loopback: true` with `network.block_net: true` (or `profile: "none"`) in the same profile |
+
+**Why:** a one-off variation still goes on the command line and wins — `--plugin` appends,
+`--plugin-config` for the same key replaces the profile value, words after `--` replace
+`launch.command` — so a profile can carry the routine launch without taking the override away.
