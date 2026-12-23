@@ -121,6 +121,11 @@ pub struct SessionRequest<'a> {
     pub clipboard: crate::cli::ClipboardPolicy,
     /// The workload, verbatim: `argv[0]` is the program, the rest are its words.
     pub cmd: &'a [String],
+    /// The profile's display name when its `launch` section supplied a session
+    /// option; `None` for a command line the operator typed. The audit root
+    /// carries it so a stored launch is distinguishable from a manual one.
+    #[cfg_attr(not(feature = "mxc-backend"), allow(dead_code))]
+    pub launch_profile: Option<&'a str>,
 }
 
 /// Exit code for a session a guardrail refused.

@@ -1229,6 +1229,25 @@ fn run_inner(
         None => profile::ResolvedProfile::default(),
     };
 
+    // The profile's `launch` section supplies the session options the operator
+    // would otherwise retype per run: its plugin list first, then `--plugin`;
+    // a `--plugin-config` for the same plugin and key replaces the profile's
+    // value; the booleans OR with the flags, so a flag can add an opt-in and
+    // no flag removes one. This happens BEFORE the network resolution: a
+    // plugin session needs the facade listener, and whether there is one is
+    // decided from the plugin list.
+    let launch = &resolved.launch;
+    let cli_allow_host_loopback = allow_host_loopback;
+    let plugins: Vec<String> = launch.effective_plugins(plugins);
+    let plugin_config: Vec<String> = launch.effective_plugin_config(plugin_config);
+    let enable_runner = enable_runner || launch.runner.unwrap_or(false);
+    let allow_host_loopback =
+        cli_allow_host_loopback || launch.allow_host_loopback.unwrap_or(false);
+    let allow_lan = allow_lan || launch.allow_lan.unwrap_or(false);
+    let no_capabilities = no_capabilities || launch.no_capabilities.unwrap_or(false);
+    let no_interactive = no_interactive || launch.no_interactive.unwrap_or(false);
+    let audit_strict = audit_strict || launch.audit_strict.unwrap_or(false);
+
     // Resolve the network configuration from the profile slice + CLI flags.
     // `--plugin` needs the listener (the facade route lives in the proxy) but
     // grants no origin: the allow-list is whatever the operator declared, and an
@@ -1244,6 +1263,40 @@ fn run_inner(
         network_profile,
         !plugins.is_empty(),
     );
+
+    // ADR-0007's refusal is re-decided on the MERGED values: the check in
+    // `run_cmd` sees the CLI flags only, so a profile that opens loopback
+    // beside `network.block_net: true` (or an appcontainer run) must be refused
+    // here, before anything is spawned.
+    if let Err(refusal) = cli::check_host_loopback(
+        allow_host_loopback,
+        net_cfg_resolved.is_blocked(),
+        backend,
+    ) {
+        eprintln!("[saife] {}", refusal.message());
+        return Ok(2);
+    }
+    if allow_host_loopback && !cli_allow_host_loopback {
+        eprintln!("{}", cli::HOST_LOOPBACK_WARNING);
+    }
+
+    // The command: the CLI's words after `--` replace a profile command whole
+    // (an operator who types a command is asking for that command); an empty
+    // command line takes `launch.command`. Neither present, and no
+    // `--print-sid` (which launches nothing), is a usage error - not the
+    // silent exit 0 an empty command list gives.
+    let command: Vec<String> = if cmd.is_empty() {
+        launch.command.clone().unwrap_or_default()
+    } else {
+        cmd.to_vec()
+    };
+    if command.is_empty() && !print_sid {
+        eprintln!(
+            "[saife] no command: pass the workload after `--` (saife run --profile X -- <command>), \
+             or set `launch.command` in the profile"
+        );
+        return Ok(2);
+    }
 
     // Merge CLI flags on top of the profile.
     let fs = profile::merge_filesystem(&resolved.filesystem, allow_cwd, allow, read_only, &cwd)?;
@@ -1282,15 +1335,16 @@ fn run_inner(
         audit_strict,
         print_sid,
         no_interactive,
-        plugins,
+        plugins: &plugins,
         plugin_dirs,
-        plugin_config,
+        plugin_config: &plugin_config,
         enable_runner,
         allow_host_loopback,
         allow_lan,
         no_capabilities,
         clipboard,
-        cmd,
+        cmd: &command,
+        launch_profile: launch.is_set().then_some(resolved.name.as_str()),
     };
     backend::select(backend)?.run(&req)
 }

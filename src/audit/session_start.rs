@@ -314,6 +314,11 @@ pub struct SessionStartFacts {
     /// (the AppContainer path, which has no UI-limit plumbing to state), keeping
     /// it distinguishable from the `none` a default `mxc` launch records.
     clipboard: Option<&'static str>,
+    /// The profile's `meta.name` when the profile's `launch` section supplied a
+    /// session option (plugins, loopback, the command line). `None` means the
+    /// session was configured by the typed command line alone - the key is
+    /// omitted then, so an audit reader can tell a stored launch from a manual one.
+    launch_profile: Option<String>,
 }
 
 /// The egress posture, as the leaf states it: the mode's name and, in
@@ -351,6 +356,7 @@ impl SessionStartFacts {
             policy: None,
             network: None,
             clipboard: None,
+            launch_profile: None,
         }
     }
 
@@ -385,6 +391,14 @@ impl SessionStartFacts {
     #[cfg_attr(not(feature = "mxc-backend"), allow(dead_code))]
     pub fn with_clipboard(mut self, posture: &'static str) -> Self {
         self.clipboard = Some(posture);
+        self
+    }
+
+    /// Record the profile whose `launch` section supplied session options.
+    /// `None` keeps the key off the leaf: "not from a profile" is not a name.
+    #[cfg_attr(not(feature = "mxc-backend"), allow(dead_code))]
+    pub fn with_launch_profile(mut self, name: Option<&str>) -> Self {
+        self.launch_profile = name.map(str::to_string);
         self
     }
 
@@ -754,6 +768,9 @@ fn write_leaf(
     if let Some(clipboard) = facts.clipboard {
         e.insert("ui_clipboard".into(), json!(clipboard));
     }
+    if let Some(profile) = &facts.launch_profile {
+        e.insert("launch_profile".into(), json!(profile));
+    }
     // Exposures and the machine policy are session posture: stderr warns while
     // it runs, and the audit is what proves afterwards that this session could
     // read `~/.kube/config`.
@@ -938,6 +955,46 @@ mod tests {
             later[0].get("ui_clipboard").is_none(),
             "an unrecorded posture must not read as `none`: {:?}",
             later[0]
+        );
+    }
+
+    /// A launch supplied by a profile's `launch` section names that profile on
+    /// the leaf; a session configured by the typed command line omits the key.
+    #[test]
+    fn the_leaf_names_the_profile_that_supplied_the_launch() {
+        let sid = fresh_sid("launch-profile");
+        {
+            let writer = Arc::new(AuditWriter::open(&sid, false).unwrap());
+            let guard = SessionStart::arm(
+                writer,
+                &sid,
+                "opencode --standalone",
+                SessionStartFacts::measured(TierFacts::default(), Some(false))
+                    .with_launch_profile(Some("blender-opencode")),
+            );
+            guard.complete(None).unwrap();
+        }
+        let with = leaves(&sid);
+        cleanup(&sid);
+        assert_eq!(with[0]["launch_profile"], json!("blender-opencode"));
+
+        let sid = fresh_sid("launch-absent");
+        {
+            let writer = Arc::new(AuditWriter::open(&sid, false).unwrap());
+            let guard = SessionStart::arm(
+                writer,
+                &sid,
+                "cmd /c echo hi",
+                SessionStartFacts::appcontainer_dacl(true).with_launch_profile(None),
+            );
+            guard.complete(None).unwrap();
+        }
+        let without = leaves(&sid);
+        cleanup(&sid);
+        assert!(
+            without[0].get("launch_profile").is_none(),
+            "a typed command line must not claim a profile: {:?}",
+            without[0]
         );
     }
 
