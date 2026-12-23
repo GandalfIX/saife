@@ -1345,3 +1345,167 @@
             "the other service answered inside the session: {text}"
         );
     }
+
+    // ------------------------------------------------------------------
+    // launch: the CLI flags layered over the profile's `launch` section
+    // ------------------------------------------------------------------
+
+    /// A profile `launch` section built by hand, so each test states exactly
+    /// the fields it exercises.
+    fn launch_section(
+        plugins: &[&str],
+        policy_file: Option<&str>,
+        command: Option<&[&str]>,
+    ) -> profile::LaunchSlice {
+        profile::LaunchSlice {
+            command: command.map(|c| c.iter().map(|w| w.to_string()).collect()),
+            plugins: plugins.iter().map(|p| p.to_string()).collect(),
+            plugin_config: policy_file
+                .map(|p| {
+                    std::collections::BTreeMap::from([(
+                        "mcp".to_string(),
+                        std::collections::BTreeMap::from([(
+                            "policy_file".to_string(),
+                            p.to_string(),
+                        )]),
+                    )])
+                })
+                .unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    /// The merge the session is built from: the profile's plugins come first
+    /// and `--plugin` appends; a `--plugin-config` for the same plugin and key
+    /// replaces the profile's value (it must not collide with it); booleans OR;
+    /// an empty command line takes `launch.command`; and the audit names the
+    /// profile only when its section supplied something.
+    #[test]
+    fn launch_section_fills_the_session_and_the_cli_flags_win() {
+        let mut launch = launch_section(&["mcp"], Some("C:/profile.json"), None);
+        launch.command = Some(vec!["opencode".to_string(), "--standalone".to_string()]);
+        launch
+            .plugin_config
+            .get_mut("mcp")
+            .unwrap()
+            .insert("timeout_s".to_string(), "30".to_string());
+        launch.allow_host_loopback = Some(true);
+        launch.runner = Some(true);
+
+        let cli_plugins = vec!["gh-gateway".to_string()];
+        let cli_config = vec!["mcp.policy_file=C:/cli.json".to_string()];
+        let cli = CliLaunch {
+            plugins: &cli_plugins,
+            plugin_config: &cli_config,
+            allow_lan: true,
+            ..Default::default()
+        };
+        let eff = resolve_launch(&launch, "blender-opencode", &cli);
+
+        assert_eq!(
+            eff.plugins,
+            vec!["mcp".to_string(), "gh-gateway".to_string()],
+            "profile plugins first, then --plugin"
+        );
+        assert_eq!(
+            eff.plugin_config,
+            vec![
+                "mcp.timeout_s=30".to_string(),
+                "mcp.policy_file=C:/cli.json".to_string()
+            ],
+            "the CLI value replaces the profile's key, and the other key stays"
+        );
+        assert!(eff.allow_host_loopback);
+        assert!(
+            eff.loopback_from_profile,
+            "no --allow-host-loopback flag was passed, so the warning must name the profile"
+        );
+        assert!(eff.enable_runner, "launch.runner ORs like the other booleans");
+        assert!(eff.allow_lan, "a CLI flag adds to the profile");
+        assert_eq!(
+            eff.command,
+            vec!["opencode".to_string(), "--standalone".to_string()],
+            "an empty command line takes launch.command"
+        );
+        assert_eq!(eff.launch_profile.as_deref(), Some("blender-opencode"));
+        assert!(!has_no_command(&eff.command, false));
+    }
+
+    /// A command on the command line replaces the profile's whole line; with
+    /// neither, the session has nothing to launch (exit 2) - except a
+    /// `--print-sid` run, which launches nothing by design and keeps exit 0.
+    #[test]
+    fn launch_command_falls_back_to_the_profile_and_cli_words_replace_it() {
+        let launch = launch_section(&[], None, Some(&["opencode", "--standalone"]));
+        let cli_cmd = vec![
+            "cmd".to_string(),
+            "/c".to_string(),
+            "echo".to_string(),
+            "hi".to_string(),
+        ];
+        let cli = CliLaunch {
+            cmd: &cli_cmd,
+            ..Default::default()
+        };
+        let eff = resolve_launch(&launch, "p", &cli);
+        assert_eq!(
+            eff.command, cli_cmd,
+            "a command on the command line replaces launch.command whole"
+        );
+        assert!(!has_no_command(&eff.command, false));
+
+        let no_command = launch_section(&[], None, None);
+        let eff = resolve_launch(&no_command, "p", &CliLaunch::default());
+        assert!(eff.command.is_empty());
+        assert!(
+            has_no_command(&eff.command, false),
+            "no command anywhere is a usage error"
+        );
+        assert!(
+            !has_no_command(&eff.command, true),
+            "--print-sid launches nothing and keeps its exit 0"
+        );
+        assert!(
+            eff.launch_profile.is_none(),
+            "an empty launch section is not a profile launch"
+        );
+    }
+
+    /// Only the profile-only opt-in prints the source note; with the flag
+    /// passed, the flag's own warning already says where it came from.
+    #[test]
+    fn loopback_from_the_cli_is_not_attributed_to_the_profile() {
+        let cli = CliLaunch {
+            allow_host_loopback: true,
+            ..Default::default()
+        };
+        let mut launch = launch_section(&[], None, None);
+        launch.allow_host_loopback = Some(false);
+        let eff = resolve_launch(&launch, "p", &cli);
+        assert!(eff.allow_host_loopback);
+        assert!(!eff.loopback_from_profile);
+
+        launch.allow_host_loopback = Some(true);
+        let eff = resolve_launch(&launch, "p", &cli);
+        assert!(
+            !eff.loopback_from_profile,
+            "both set it: the flag's warning is already the right source line"
+        );
+
+        let eff = resolve_launch(&launch, "p", &CliLaunch::default());
+        assert!(eff.allow_host_loopback);
+        assert!(eff.loopback_from_profile);
+    }
+
+    #[test]
+    fn the_loopback_source_note_names_the_profile_and_the_field() {
+        let note = loopback_source_note("blender-opencode");
+        assert!(
+            note.contains("blender-opencode") && note.contains("launch.allow_host_loopback"),
+            "{note}"
+        );
+        assert!(
+            note.contains("not from --allow-host-loopback"),
+            "the warning text still names the flag, so this line has to correct it: {note}"
+        );
+    }

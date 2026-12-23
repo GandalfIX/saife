@@ -1243,8 +1243,10 @@ pub struct RawLaunch {
     #[serde(default)]
     pub plugins: Vec<String>,
     /// Per-plugin manifest config overrides:
-    /// `{ "<plugin>": { "<key>": "<value>" } }`. Values expand the closed
-    /// profile variable set, so a policy path can be `$USERPROFILE/...`.
+    /// `{ "<plugin>": { "<key>": "<value>" } }`. Values expand the profile
+    /// variable set, so a policy path can be `$USERPROFILE/...`; `$CWD` and
+    /// `$SID` are refused here, because the value names a file the plugin
+    /// sidecar reads host-side and the workspace is writable by the workload.
     #[serde(default)]
     pub plugin_config: BTreeMap<String, BTreeMap<String, String>>,
     /// `--allow-host-loopback` for this launch (ADR-0007).
@@ -1328,13 +1330,63 @@ impl LaunchSlice {
     }
 }
 
+/// Tokens a `launch.plugin_config` value may not use.
+///
+/// The value names a config file the plugin sidecar reads HOST-side, outside
+/// the sandbox, so the two tokens that point at something the workload can
+/// write or that does not exist yet are refused:
+///
+/// * `$CWD` is the session workspace, which the workload can write. A profile
+///   that named a workspace file here would let a checkout replace its own
+///   plugin policy - the shape `--plugin-config` refuses to auto-discover.
+/// * `$SID` has no value when a profile loads and is never substituted into
+///   this section; it would reach the sidecar as the literal text `$SID`.
+///
+/// The other profile variables (`$USERPROFILE`, `$HOME`, `$LOCALAPPDATA`, ...)
+/// stay available, so a policy path remains machine-independent.
+const HOST_CONFIG_REFUSED_TOKENS: &[&str] = &["CWD", "SID"];
+
+/// Refuse a `plugin_config` value that uses one of
+/// [`HOST_CONFIG_REFUSED_TOKENS`], naming the entry, the token and the reason.
+fn refuse_host_config_tokens(plugin: &str, key: &str, value: &str) -> Result<()> {
+    let mut rest = value;
+    while let Some(at) = rest.find('$') {
+        let after = &rest[at + 1..];
+        let len = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .count();
+        if len == 0 {
+            rest = after;
+            continue;
+        }
+        let ident = &after[..len];
+        if HOST_CONFIG_REFUSED_TOKENS.contains(&ident) {
+            let why = match ident {
+                "CWD" => {
+                    "$CWD is the session workspace, which the workload can write, so a checkout \
+                     could replace its own plugin policy"
+                }
+                _ => "$SID has no value when a profile loads and is not substituted here",
+            };
+            bail!(
+                "launch.plugin_config `{plugin}.{key}` uses ${ident}: a plugin config value names \
+                 a file the plugin sidecar reads on the host, and {why}. Use an absolute path or \
+                 $USERPROFILE / $LOCALAPPDATA / ... instead."
+            );
+        }
+        rest = &after[len..];
+    }
+    Ok(())
+}
+
 /// Resolve the `launch` slice from the raw block.
 ///
-/// `plugin_config` values expand the closed profile variable set, and each
-/// entry goes through the same parser `--plugin-config` uses: a profile and a
-/// command line must not disagree about what a valid override is (a bad plugin
-/// label, an empty value or a control character is refused at load, naming the
-/// entry).
+/// `plugin_config` values expand the profile variable set (except the host-config
+/// tokens [`refuse_host_config_tokens`] names), and each entry goes through the
+/// same parser `--plugin-config` uses: a profile and a command line must not
+/// disagree about what a valid override is (a bad plugin label, an empty value
+/// or a control character is refused at load, naming the entry).
 fn resolve_launch_slice(raw: &Option<RawLaunch>, cwd: &Path) -> Result<LaunchSlice> {
     let Some(l) = raw else {
         return Ok(LaunchSlice::default());
@@ -1342,6 +1394,7 @@ fn resolve_launch_slice(raw: &Option<RawLaunch>, cwd: &Path) -> Result<LaunchSli
     let mut plugin_config: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (plugin, keys) in &l.plugin_config {
         for (key, value) in keys {
+            refuse_host_config_tokens(plugin, key, value)?;
             let expanded = expand_vars(value, cwd).with_context(|| {
                 format!("launch.plugin_config `{plugin}.{key}` value `{value}`")
             })?;
@@ -1635,12 +1688,9 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
     let mut launch_plugins: Vec<String> = Vec::new();
     let mut launch_plugin_config: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
     let mut launch_command: Vec<(String, Vec<String>)> = Vec::new();
-    let mut launch_allow_host_loopback: Vec<(String, bool)> = Vec::new();
-    let mut launch_allow_lan: Vec<(String, bool)> = Vec::new();
-    let mut launch_runner: Vec<(String, bool)> = Vec::new();
-    let mut launch_no_capabilities: Vec<(String, bool)> = Vec::new();
-    let mut launch_no_interactive: Vec<(String, bool)> = Vec::new();
-    let mut launch_audit_strict: Vec<(String, bool)> = Vec::new();
+    // One map for the six launch booleans, keyed by the refusal key: a seventh
+    // key cannot leave a column half-wired.
+    let mut launch_flags: BTreeMap<&'static str, Vec<(String, bool)>> = BTreeMap::new();
 
     for (spelled, part) in parts {
         // The refusal must name the PARENT, not the spelling: a profile reached as
@@ -1737,23 +1787,20 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
             if let Some(cmd) = &l.command {
                 launch_command.push((n.to_string(), cmd.clone()));
             }
-            if let Some(v) = l.allow_host_loopback {
-                launch_allow_host_loopback.push((n.to_string(), v));
-            }
-            if let Some(v) = l.allow_lan {
-                launch_allow_lan.push((n.to_string(), v));
-            }
-            if let Some(v) = l.runner {
-                launch_runner.push((n.to_string(), v));
-            }
-            if let Some(v) = l.no_capabilities {
-                launch_no_capabilities.push((n.to_string(), v));
-            }
-            if let Some(v) = l.no_interactive {
-                launch_no_interactive.push((n.to_string(), v));
-            }
-            if let Some(v) = l.audit_strict {
-                launch_audit_strict.push((n.to_string(), v));
+            for (key, value) in [
+                ("launch.allow_host_loopback", l.allow_host_loopback),
+                ("launch.allow_lan", l.allow_lan),
+                ("launch.runner", l.runner),
+                ("launch.no_capabilities", l.no_capabilities),
+                ("launch.no_interactive", l.no_interactive),
+                ("launch.audit_strict", l.audit_strict),
+            ] {
+                if let Some(v) = value {
+                    launch_flags
+                        .entry(key)
+                        .or_default()
+                        .push((n.to_string(), v));
+                }
             }
         }
     }
@@ -1810,22 +1857,16 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
     // The child decides first here too: a launch scalar the child sets is its
     // own, and only the keys it leaves unset must be agreed by the parents.
     let child_launch = child.launch.as_ref();
-    let bool_scalar =
-        |key: &str, own: Option<bool>, vals: &[(String, bool)]| -> Result<Option<bool>> {
-            match own {
-                Some(v) => Ok(Some(v)),
-                None => agree(key, vals),
-            }
-        };
+    let pick = |key: &str, own: Option<bool>| -> Result<Option<bool>> {
+        match own {
+            Some(v) => Ok(Some(v)),
+            None => agree(key, launch_flags.get(key).map(Vec::as_slice).unwrap_or(&[])),
+        }
+    };
     let launch_has_any = !launch_plugins.is_empty()
         || !launch_plugin_config.is_empty()
         || !launch_command.is_empty()
-        || !launch_allow_host_loopback.is_empty()
-        || !launch_allow_lan.is_empty()
-        || !launch_runner.is_empty()
-        || !launch_no_capabilities.is_empty()
-        || !launch_no_interactive.is_empty()
-        || !launch_audit_strict.is_empty();
+        || !launch_flags.is_empty();
     let launch = if !launch_has_any {
         None
     } else {
@@ -1840,35 +1881,23 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
             },
             plugins: dedupe_vec(launch_plugins),
             plugin_config: merged_cfg,
-            allow_host_loopback: bool_scalar(
+            allow_host_loopback: pick(
                 "launch.allow_host_loopback",
                 child_launch.and_then(|l| l.allow_host_loopback),
-                &launch_allow_host_loopback,
             )?,
-            allow_lan: bool_scalar(
-                "launch.allow_lan",
-                child_launch.and_then(|l| l.allow_lan),
-                &launch_allow_lan,
-            )?,
-            runner: bool_scalar(
-                "launch.runner",
-                child_launch.and_then(|l| l.runner),
-                &launch_runner,
-            )?,
-            no_capabilities: bool_scalar(
+            allow_lan: pick("launch.allow_lan", child_launch.and_then(|l| l.allow_lan))?,
+            runner: pick("launch.runner", child_launch.and_then(|l| l.runner))?,
+            no_capabilities: pick(
                 "launch.no_capabilities",
                 child_launch.and_then(|l| l.no_capabilities),
-                &launch_no_capabilities,
             )?,
-            no_interactive: bool_scalar(
+            no_interactive: pick(
                 "launch.no_interactive",
                 child_launch.and_then(|l| l.no_interactive),
-                &launch_no_interactive,
             )?,
-            audit_strict: bool_scalar(
+            audit_strict: pick(
                 "launch.audit_strict",
                 child_launch.and_then(|l| l.audit_strict),
-                &launch_audit_strict,
             )?,
         })
     };
@@ -5065,7 +5094,10 @@ mod tests {
             std::env::set_var("USERPROFILE", &store);
         }
         let inside = load_and_resolve("blender-opencode", &root);
-        let refused = load_and_resolve(outside.join("blender-opencode.json").to_str().unwrap(), &root);
+        let refused = load_and_resolve(
+            outside.join("blender-opencode.json").to_str().unwrap(),
+            &root,
+        );
         let policy_only =
             load_and_resolve(outside.join("policy-only.json").to_str().unwrap(), &root);
 
@@ -5132,6 +5164,16 @@ mod tests {
             r#"{"meta":{"name":"bad-key","schema_version":1},"launch":{"plugin_config":{"mcp":{"PolicyFile":"x.json"}}}}"#,
         )
         .unwrap();
+        std::fs::write(
+            profiles.join("bad-cwd.json"),
+            r#"{"meta":{"name":"bad-cwd","schema_version":1},"launch":{"plugin_config":{"mcp":{"policy_file":"$CWD/pol.json"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("bad-sid.json"),
+            r#"{"meta":{"name":"bad-sid","schema_version":1},"launch":{"plugin_config":{"mcp":{"policy_file":"$SID/pol.json"}}}}"#,
+        )
+        .unwrap();
 
         let _env = crate::env_lock();
         let saved = std::env::var_os("USERPROFILE");
@@ -5141,6 +5183,8 @@ mod tests {
         let good = load_and_resolve("good", &root);
         let bad_token = load_and_resolve("bad-token", &root);
         let bad_key = load_and_resolve("bad-key", &root);
+        let bad_cwd = load_and_resolve("bad-cwd", &root);
+        let bad_sid = load_and_resolve("bad-sid", &root);
 
         match saved {
             Some(v) => unsafe { std::env::set_var("USERPROFILE", v) },
@@ -5168,6 +5212,26 @@ mod tests {
             err.contains("launch.plugin_config"),
             "the refusal names the section entry: {err}"
         );
+        let err = match bad_cwd {
+            Ok(_) => panic!(
+                "$CWD is the session workspace, which the workload can write; a plugin config \
+                 value must refuse it"
+            ),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("launch.plugin_config") && err.contains("$CWD"),
+            "the refusal names the entry and the token: {err}"
+        );
+        assert!(
+            err.contains("sidecar"),
+            "and says why a plugin config value is held to this: {err}"
+        );
+        let err = match bad_sid {
+            Ok(_) => panic!("$SID is never substituted here; the value must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("$SID"), "the refusal names the token: {err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -5222,12 +5286,14 @@ mod tests {
             },
             ..Default::default()
         };
-        let v: serde_json::Value =
-            serde_json::from_str(&to_expanded_json(&resolved, &[])).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&to_expanded_json(&resolved, &[])).unwrap();
         assert_eq!(v["launch"]["command"][0], "opencode");
         assert_eq!(v["launch"]["command"][1], "--standalone");
         assert_eq!(v["launch"]["plugins"][0], "mcp");
-        assert_eq!(v["launch"]["plugin_config"]["mcp"]["policy_file"], "C:/mcp.json");
+        assert_eq!(
+            v["launch"]["plugin_config"]["mcp"]["policy_file"],
+            "C:/mcp.json"
+        );
         assert_eq!(v["launch"]["allow_host_loopback"], true);
         assert_eq!(
             v["launch"]["allow_lan"], false,
