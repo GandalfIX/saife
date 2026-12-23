@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
 PackageIdentifier: GandalfIX.SAIFE-Sandbox
-PackageVersion: 0.7.1
+PackageVersion: 0.8.0
 # The default backend needs the in-box base-container / PSEC support of Windows 11
 # 24H2. The AppContainer backend also runs on older builds, but this package's
 # default path does not, so the floor is stated instead of discovered at runtime.
@@ -15,8 +15,8 @@ Installers:
     # Rewritten by packaging/release.ps1 from the built asset; the archive is FLAT
     # (no wrapper directory), which is what NestedInstallerFiles requires. Never edit
     # the URL or the hash by hand - a hand-edited hash is the known drift source.
-    InstallerUrl: https://github.com/GandalfIX/saife/releases/download/v0.7.1/saife-0.7.1-x64.zip
-    InstallerSha256: 99BD5A7866C1037EF954736959A94C3A46A62BCF219AAEB362BB15EC82FFFBA1
+    InstallerUrl: https://github.com/GandalfIX/saife/releases/download/v0.8.0/saife-0.8.0-x64.zip
+    InstallerSha256: 890A0CC2B16A18A48DEE2F3229A3ABB2F882B4393CC9DED19AACB963D0FF089E
     NestedInstallerType: portable
     NestedInstallerFiles:
       # The supervisor must find its launcher beside itself: both files are
@@ -32,8 +32,8 @@ Installers:
     # sha256 of saife-<version>-arm64.zip, and refusing the mismatch until then is
     # the correct behaviour - an install from this manifest before that step has to
     # fail rather than install unverified bytes.
-    InstallerUrl: https://github.com/GandalfIX/saife/releases/download/v0.7.1/saife-0.7.1-arm64.zip
-    InstallerSha256: A2C229A23757AC0785E0F3551D52ED1BD02D483BBF980AE811ED1ABD9BD53D85
+    InstallerUrl: https://github.com/GandalfIX/saife/releases/download/v0.8.0/saife-0.8.0-arm64.zip
+    InstallerSha256: B9033AAD5B4416DFE077B4102D6052CC10DED5A4DA9FB907BBCAAA63FA7D20AC
     NestedInstallerType: portable
     NestedInstallerFiles:
       - RelativeFilePath: saife.exe
