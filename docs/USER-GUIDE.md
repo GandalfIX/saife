@@ -595,10 +595,16 @@ file — nothing about one vendor's flags is compiled into the binary.
 The section carries these keys, each the profile form of one `saife run` flag:
 `command` (the words after `--`), `plugins` (`--plugin`), `plugin_config`
 (`--plugin-config`, written `{ "plugin": { "key": "value" } }`, values taking the
-same `$VAR` set as paths), `allow_host_loopback`, `allow_lan`, `runner`,
-`no_capabilities`, `no_interactive` and `audit_strict`. `--expose-credential`,
-`--plugin-dir` and `--backend` stay on the command line: an exposure is a loud
-per-session decision, and the other two describe host code and host state.
+same `$VAR` set as paths except `$CWD` and `$SID`), `allow_host_loopback`,
+`allow_lan`, `runner`, `no_capabilities`, `no_interactive` and `audit_strict`.
+`--expose-credential`, `--plugin-dir` and `--backend` stay on the command line:
+an exposure is a loud per-session decision, and the other two describe host code
+and host state.
+
+`plugin_config` values are read host-side, so `$CWD` and `$SID` are refused
+there: `$CWD` is the session workspace, which the workload can write — a checkout
+could replace its own plugin policy — and `$SID` has no value when a profile
+loads. Use `$USERPROFILE`, `$LOCALAPPDATA`, ... or an absolute path.
 
 The command line still wins. `--plugin` appends to the profile's list,
 `--plugin-config` for the same plugin and key replaces the profile's value, a

@@ -27,7 +27,12 @@ minor release may break the profile schema; the error message names the fix.
   usage error (exit 2) instead of a silent exit 0.
 - A profile that opens loopback (`launch.allow_host_loopback`) beside
   `network.block_net: true` is refused: the ADR-0007 check now runs on the merged
-  values, not only on the CLI flags.
+  values, not only on the CLI flags. When the profile opened loopback, the
+  warning and the refusal name the profile field beside the flag-named text.
+- `launch.plugin_config` values expand the profile variables **except `$CWD` and
+  `$SID`**, which are refused: the value names a file the sidecar reads host-side,
+  `$CWD` is the workload-writable workspace (a checkout could replace its own
+  plugin policy) and `$SID` is never substituted there.
 
 ## [0.8.0] - 2026-12-23
 

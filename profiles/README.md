@@ -249,7 +249,9 @@ the file there); a `launch` section anywhere else is refused. The plugin (`mcp`)
 must be installed under `%USERPROFILE%\.saife\plugins\mcp` and the policy file
 the one the plugin expects, so treat this sample as unverified until both exist -
 the profile itself only names them. `saife profile show blender-opencode
---expanded` prints the resolved section.
+--expanded` prints the resolved section. `plugin_config` values expand the profile
+variables except `$CWD` and `$SID` (both refused there: a host-side config file
+must not point at the workspace, and `$SID` has no value at load time).
 
 ## `opencode.json` - see the user guide
 

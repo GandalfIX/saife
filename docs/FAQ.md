@@ -679,10 +679,15 @@ What to know before you move options there:
 - **`--expose-credential`, `--plugin-dir` and `--backend` stay on the command
   line** — an exposure is a loud per-session decision, and the other two
   describe host code and host state.
+- **`plugin_config` values refuse `$CWD` and `$SID`.** The value names a file the
+  plugin sidecar reads on the host; `$CWD` is the workspace the workload can
+  write, and `$SID` has no value when a profile loads. Use `$USERPROFILE`,
+  `$LOCALAPPDATA`, ... or an absolute path.
 - **`saife profile show <name> --expanded`** prints the resolved launch section
   (expanded variables, merged `extends`) before a session starts. An unknown
-  key, or an empty command with no `launch.command`, fails there with the
-  message you would see at run time.
+  key fails there with the message you would see at run time; a missing
+  `launch.command` prints as `"command": null` and is refused when the session
+  starts (exit 2).
 - The session's audit root records `launch_profile: <name>` when the profile
   supplied a launch option, so `saife audit show <sid> --json` tells a stored
   launch from a typed command line.

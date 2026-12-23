@@ -231,3 +231,13 @@ not a new binary.
   profile with no command and no `--` (exit 2), loopback beside `block_net` in
   one profile (exit 2), and the same launch profile copied outside the store
   (exit 1, naming the store).
+
+* **Review round (security + style).** `launch.plugin_config` values now refuse
+  `$CWD` and `$SID`: the value names a host-side config file, `$CWD` is the
+  workload-writable workspace (a checkout could replace its own plugin policy),
+  and `$SID` has no value at load time. The `run_inner` merge moved into a pure
+  `resolve_launch` with unit tests (`CliLaunch` / `EffectiveLaunch`), the six
+  launch booleans accumulate in one map keyed by their refusal key, the loopback
+  warning and refusal name the profile when the opt-in came from the profile, and
+  the FAQ sentence claiming `profile show --expanded` fails on a missing command
+  is corrected (it exits 0 with `"command": null`; the refusal is at run time).
