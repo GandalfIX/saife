@@ -631,3 +631,34 @@ the same accepted downgrade. Two exceptions worth naming:
 - `--block-net` and `--allow-host-loopback` are mutually exclusive: a session with no proxy has
   no network session whose loopback could be opened, and `saife run` refuses the combination.
 
+## Why does opencode's `grep`/`glob` hang inside the sandbox on Windows?
+
+Symptom: the model call succeeds, but the first broad `grep` tool call stays `running`
+indefinitely (interrupting it records `Tool execution interrupted: grep`), so the session
+looks stuck after the first LLM response. Narrow searches finish normally.
+
+Cause: when a grep/glob result is truncated (or times out), OpenCode kills the still-running
+`rg.exe` with `cmd /d /s /c "taskkill /pid <pid> /T /F"`. Inside the MXC BaseContainer tier
+(PSEC) WMI COM activation is denied, and `taskkill /T` uses WMI to walk the process tree; on
+that failure `taskkill` prompts for a password (`Type the password for <COMPUTER>\<USER>:`)
+and blocks forever reading the inherited stdin pipe that OpenCode never closes. The command
+itself is healthy: `taskkill /?` works, `taskkill ... < NUL` fails fast, and Node
+`child.kill()` / PowerShell `Stop-Process` terminate the child fine. It is not a slowness or
+elevation issue; another machine with the same sandbox shows the same `taskkill` hang.
+
+Workaround: put this `taskkill.cmd` in the directory you launch `opencode` from (the
+current directory is searched before System32; do not commit it):
+
+```bat
+@echo off
+"C:\Windows\System32\taskkill.exe" %* <NUL
+```
+
+The real `taskkill` then fails fast instead of hanging, and OpenCode falls back to its direct
+`proc.kill()` (which works inside saife). Alternatively, avoid the kill path by asking for a
+large explicit `limit` in broad searches and using `shell` with `rg` for very broad ones. If a
+session is already stuck, killing the hung `taskkill.exe` from the host unblocks it.
+
+Upstream: OpenCode issue #73753 and fix PR #73814 (open/unmerged as of 2026-12-24); see
+`docs/notes/2026-12-24-opencode-taskkill-hang.md` for measurements and evidence.
+
