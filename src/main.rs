@@ -1182,6 +1182,96 @@ fn run_cmd(
     }
 }
 
+/// The launch options the command line carried, before the profile's `launch`
+/// section is layered under them.
+///
+/// `Default` gives the empty command line: no plugins, no flags, no command.
+#[derive(Default)]
+struct CliLaunch<'a> {
+    plugins: &'a [String],
+    plugin_config: &'a [String],
+    enable_runner: bool,
+    allow_host_loopback: bool,
+    allow_lan: bool,
+    no_capabilities: bool,
+    no_interactive: bool,
+    audit_strict: bool,
+    cmd: &'a [String],
+}
+
+/// One session's launch after the merge: the profile's `launch` section with
+/// the CLI flags appended (plugins), replacing (plugin_config, the command) or
+/// OR-ed (the booleans).
+struct EffectiveLaunch {
+    plugins: Vec<String>,
+    plugin_config: Vec<String>,
+    enable_runner: bool,
+    allow_host_loopback: bool,
+    allow_lan: bool,
+    no_capabilities: bool,
+    no_interactive: bool,
+    audit_strict: bool,
+    /// The workload: the CLI's words after `--` replace a profile command whole;
+    /// an empty command line takes `launch.command`.
+    command: Vec<String>,
+    /// The merged opt-in came from the profile, not from `--allow-host-loopback`:
+    /// the warning and refusal texts name the flag, and no flag was passed.
+    loopback_from_profile: bool,
+    /// The profile whose `launch` section supplied an option; `None` when the
+    /// command line alone configured the launch. The audit root carries it.
+    launch_profile: Option<String>,
+}
+
+/// Merge the CLI's launch options with the profile's `launch` section.
+///
+/// Pure, so the order and the fallbacks are pinned by tests instead of by a
+/// live run: `--plugin` appends to the profile's list, a `--plugin-config` for
+/// the same plugin and key replaces the profile's value, booleans OR (a flag
+/// can add an opt-in; no flag removes one), and the command line's words
+/// replace the profile's command whole.
+fn resolve_launch(
+    launch: &profile::LaunchSlice,
+    profile_name: &str,
+    cli: &CliLaunch<'_>,
+) -> EffectiveLaunch {
+    let flag = |own: bool, from_profile: Option<bool>| own || from_profile.unwrap_or(false);
+    let allow_host_loopback = flag(cli.allow_host_loopback, launch.allow_host_loopback);
+    EffectiveLaunch {
+        plugins: launch.effective_plugins(cli.plugins),
+        plugin_config: launch.effective_plugin_config(cli.plugin_config),
+        enable_runner: flag(cli.enable_runner, launch.runner),
+        allow_host_loopback,
+        allow_lan: flag(cli.allow_lan, launch.allow_lan),
+        no_capabilities: flag(cli.no_capabilities, launch.no_capabilities),
+        no_interactive: flag(cli.no_interactive, launch.no_interactive),
+        audit_strict: flag(cli.audit_strict, launch.audit_strict),
+        command: if cli.cmd.is_empty() {
+            launch.command.clone().unwrap_or_default()
+        } else {
+            cli.cmd.to_vec()
+        },
+        loopback_from_profile: allow_host_loopback && !cli.allow_host_loopback,
+        launch_profile: launch.is_set().then(|| profile_name.to_string()),
+    }
+}
+
+/// Whether this run has nothing to launch: no command from the command line,
+/// none from the profile, and not a `--print-sid` run (which launches nothing
+/// by design and keeps its exit 0).
+fn has_no_command(command: &[String], print_sid: bool) -> bool {
+    command.is_empty() && !print_sid
+}
+
+/// The line printed beside the loopback warning or refusal when the opt-in came
+/// from a profile's `launch` section: those texts name `--allow-host-loopback`,
+/// and no flag was passed.
+fn loopback_source_note(profile: &str) -> String {
+    format!(
+        "[saife] the loopback opt-in comes from the profile `{profile}` \
+         (launch.allow_host_loopback), not from --allow-host-loopback"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_inner(
     // P3.0: the backend `cli::route_backend` already approved. `AppContainer`
@@ -1229,6 +1319,35 @@ fn run_inner(
         None => profile::ResolvedProfile::default(),
     };
 
+    // The profile's `launch` section supplies the session options the operator
+    // would otherwise retype per run, with the CLI flags layered on top. This
+    // happens BEFORE the network resolution: a plugin session needs the facade
+    // listener, and whether there is one is decided from the plugin list.
+    let cli_launch = CliLaunch {
+        plugins,
+        plugin_config,
+        enable_runner,
+        allow_host_loopback,
+        allow_lan,
+        no_capabilities,
+        no_interactive,
+        audit_strict,
+        cmd,
+    };
+    let EffectiveLaunch {
+        plugins,
+        plugin_config,
+        enable_runner,
+        allow_host_loopback,
+        allow_lan,
+        no_capabilities,
+        no_interactive,
+        audit_strict,
+        command,
+        loopback_from_profile,
+        launch_profile,
+    } = resolve_launch(&resolved.launch, &resolved.name, &cli_launch);
+
     // Resolve the network configuration from the profile slice + CLI flags.
     // `--plugin` needs the listener (the facade route lives in the proxy) but
     // grants no origin: the allow-list is whatever the operator declared, and an
@@ -1244,6 +1363,35 @@ fn run_inner(
         network_profile,
         !plugins.is_empty(),
     );
+
+    // ADR-0007's refusal is re-decided on the MERGED values: the check in
+    // `run_cmd` sees the CLI flags only, so a profile that opens loopback
+    // beside `network.block_net: true` (or an appcontainer run) must be refused
+    // here, before anything is spawned.
+    if let Err(refusal) =
+        cli::check_host_loopback(allow_host_loopback, net_cfg_resolved.is_blocked(), backend)
+    {
+        eprintln!("[saife] {}", refusal.message());
+        if loopback_from_profile {
+            eprintln!("{}", loopback_source_note(&resolved.name));
+        }
+        return Ok(2);
+    }
+    if loopback_from_profile {
+        eprintln!("{}", loopback_source_note(&resolved.name));
+        eprintln!("{}", cli::HOST_LOOPBACK_WARNING);
+    }
+
+    // Neither the command line nor the profile named a workload, and this is not
+    // a `--print-sid` run: a usage error, not the silent exit 0 an empty command
+    // list gives.
+    if has_no_command(&command, print_sid) {
+        eprintln!(
+            "[saife] no command: pass the workload after `--` (saife run --profile X -- <command>), \
+             or set `launch.command` in the profile"
+        );
+        return Ok(2);
+    }
 
     // Merge CLI flags on top of the profile.
     let fs = profile::merge_filesystem(&resolved.filesystem, allow_cwd, allow, read_only, &cwd)?;
@@ -1282,15 +1430,16 @@ fn run_inner(
         audit_strict,
         print_sid,
         no_interactive,
-        plugins,
+        plugins: &plugins,
         plugin_dirs,
-        plugin_config,
+        plugin_config: &plugin_config,
         enable_runner,
         allow_host_loopback,
         allow_lan,
         no_capabilities,
         clipboard,
-        cmd,
+        cmd: &command,
+        launch_profile: launch_profile.as_deref(),
     };
     backend::select(backend)?.run(&req)
 }

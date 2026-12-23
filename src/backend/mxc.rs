@@ -39,6 +39,7 @@ impl ContainmentBackend for MxcBackend {
             req.no_capabilities,
             req.clipboard,
             req.cmd,
+            req.launch_profile,
         )
     }
 }
@@ -196,6 +197,9 @@ fn run_mxc_session(
     // The resolved clipboard posture (`--clipboard` over `ui.clipboard`).
     clipboard: cli::ClipboardPolicy,
     cmd: &[String],
+    // The profile whose `launch` section supplied session options, for the
+    // audit root: `None` when the command line alone configured the session.
+    launch_profile: Option<&str>,
 ) -> Result<i32> {
     // Decision 7: `--print-sid` yields the id and returns, exactly as the
     // AppContainer path does — nothing is launched, so nothing needs a launcher.
@@ -295,6 +299,9 @@ fn run_mxc_session(
         // launch carries), so the leaf answers "could this session read my
         // clipboard?" without the command line it was started with.
         .with_clipboard(clipboard.as_str())
+        // Which profile, if any, supplied the launch options (plugins, loopback,
+        // the command line): a reader can tell a stored launch from a typed one.
+        .with_launch_profile(launch_profile)
         // The credential posture this session launches with, resolved through
         // the same `effective_denies` the filesystem policy used - so the leaf
         // cannot describe an exposure the launch does not have.

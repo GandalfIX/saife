@@ -24,6 +24,9 @@ A run gets **only what you grant it**:
   `--block-net` refuses everything.
 - **Everything is audited**: each run writes a hash-chained, signed log you can
   inspect afterwards (`saife audit show|verify`).
+- **A profile carries the policy — and the launch**: grants, network, limits, and
+  optionally a `launch` section with the plugin, the options and the command.
+  A repeated run is then one name, `saife run --profile <name>` (§5.0a).
 
 The program you run is unchanged; it just cannot reach anything you did not
 grant.
@@ -109,6 +112,10 @@ An agent that only needs local work gets no network at all:
 ```powershell
 saife run --allow-cwd --block-net -- opencode
 ```
+
+A launch you repeat belongs in a profile rather than in your shell history: the
+profile's `launch` section carries the plugin, the options and the command, so
+`saife run --profile <name>` is the whole run. See §5.0a.
 
 Two hard limits worth knowing before you put an agent behind this:
 
@@ -553,6 +560,76 @@ limit: an out-of-range value warns and falls back to the default. A session that
 stops doing anything still holds its deadline, so a seven-day term is a backstop
 for a run you meant to leave going, not a substitute for supervising it.
 
+### 5.0a The launch section — one name, one command line
+
+Everything that describes HOW one tool is launched — the plugin, its policy file,
+the loopback opt-in, the workload command — can live in the profile's `launch`
+section, next to the policy it belongs with. A repeated launch is then one short
+command line:
+
+```json
+{
+  "meta": { "name": "blender-opencode", "version": "1.0.0", "schema_version": 1 },
+  "extends": ["opencode"],
+  "launch": {
+    "command": ["opencode", "--standalone"],
+    "plugins": ["mcp"],
+    "plugin_config": {
+      "mcp": { "policy_file": "$USERPROFILE/.saife/mcp/default.json" }
+    },
+    "allow_host_loopback": true
+  }
+}
+```
+
+```powershell
+saife run --profile blender-opencode
+```
+
+The child inherits the whole `opencode` policy through `extends`; the `launch`
+section adds only the launch. The command is the program and its arguments word
+by word: no shell and no quoting rules, the same `CreateProcessW` path the words
+after `--` take. When the tool renames a flag, the edit is one line in your own
+file — nothing about one vendor's flags is compiled into the binary.
+
+The section carries these keys, each the profile form of one `saife run` flag:
+`command` (the words after `--`), `plugins` (`--plugin`), `plugin_config`
+(`--plugin-config`, written `{ "plugin": { "key": "value" } }`, values taking the
+same `$VAR` set as paths except `$CWD` and `$SID`), `allow_host_loopback`,
+`allow_lan`, `runner`, `no_capabilities`, `no_interactive` and `audit_strict`.
+`--expose-credential`, `--plugin-dir` and `--backend` stay on the command line:
+an exposure is a loud per-session decision, and the other two describe host code
+and host state.
+
+`plugin_config` values are read host-side, so `$CWD` and `$SID` are refused
+there: `$CWD` is the session workspace, which the workload can write — a checkout
+could replace its own plugin policy — and `$SID` has no value when a profile
+loads. Use `$USERPROFILE`, `$LOCALAPPDATA`, ... or an absolute path.
+
+The command line still wins. `--plugin` appends to the profile's list,
+`--plugin-config` for the same plugin and key replaces the profile's value, a
+boolean flag ORs with the profile (a flag can add an opt-in; no flag removes
+one), and a command after `--` REPLACES `launch.command` whole. An empty command
+line with neither a `--` command nor `launch.command` is a usage error, not the
+silent exit 0 an empty command list used to give.
+
+**The `launch` section is honoured only inside `%USERPROFILE%\.saife\profiles\`.**
+A profile at any other path (a tracked sample, a cloned repository) that carries
+one is refused, naming the store. The section can name host-side plugin code and
+wider reach, and cloning a repository must not gain either from running
+`saife run` in it — the same rule as `--plugin-dir` and the refusal of relative
+profile paths. A policy-only profile outside the store loads exactly as before.
+
+Across `extends`: the child's `command` replaces its parent's; `plugins`
+concatenate; `plugin_config` merges per key with the child winning; a boolean
+left unset by the child follows its parent, and parents that disagree on one
+need the child to choose.
+
+`saife profile show <name> --expanded` prints the resolved launch section, and the
+session's audit root records `launch_profile: <name>` when the profile supplied
+any launch option — so a stored launch and a typed command line are
+distinguishable in the log.
+
 ### 5.1 Ready-made profiles
 
 `profiles/` in the repository ships working samples with the reasoning for every
@@ -563,6 +640,7 @@ path and host, and the verified status of each:
 | `node.json` | Node.js, npm (cache, global prefix, nvm trees) | `npm install` + `require` inside the sandbox |
 | `jvm.json` | JDK, Gradle, Maven (`~/.gradle`, `~/.m2`) | `javac`/`java` yes; **Gradle no** — its daemon needs loopback |
 | `opencode.json` | the opencode TUI and its state directories | TUI renders, keys work, model round-trip |
+| `blender-opencode.json` | `opencode.json` plus a `launch` section: the mcp plugin, its policy file, loopback | sample; the mcp plugin and the policy file must be installed first |
 
 Copy one to `%USERPROFILE%\.saife\profiles\` and use `--profile <name>`. Two
 Windows facts they document: batch shims (`npm`, `gradle`, `mvn`, `npx`) need
@@ -589,6 +667,11 @@ A plugin is a directory with a manifest:
 `--plugin <name>` loads one (repeatable). `--plugin-dir <PATH>` adds another
 root, searched **before** the global one, in the order given (repeatable). The
 first root that holds the name wins; a later copy is shadowed, never merged.
+
+`--plugin` and `--plugin-config` can also live in the profile's `launch` section
+(§5.0a), so a repeated launch that needs a sidecar does not retype the plugin and
+its policy file: the profile names both, and a `--plugin-config` on the command
+line still overrides a key of the same name.
 
 **Nothing inside a workspace is discovered automatically.** A cloned repository
 must not gain host-side code execution from the act of running `saife run` in
@@ -984,6 +1067,9 @@ An agent-facing skill and a one-command shim live in
 | `this build was made with --no-default-features ... falling back` | the binary was built without the default backend | rebuild without `--no-default-features` |
 | `audit verify` says `INCOMPLETE` | the session did not end cleanly | expected after a kill; the leaves are still valid evidence |
 | PowerShell prints `InitializeDefaultDrives ... provider "FileSystem"` | PS 5.1 startup noise in the container's filesystem view | ignore |
+| `no command: pass the workload after -- ... or set launch.command` | no CLI command and no profile `launch.command` (exit 2) | pass `-- <command>`, or add `launch.command` to the profile |
+| `launch section in <path> is refused ... only inside ...profiles` | a profile with a `launch` section sits outside `%USERPROFILE%\.saife\profiles\` | copy the file into the store, or pass the options on the command line |
+| `--allow-host-loopback needs a network session` (exit 2) | `launch.allow_host_loopback: true` with `network.block_net: true` / `profile: "none"` | drop one; a blocked session has no listener to open loopback on |
 
 ---
 

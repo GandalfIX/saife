@@ -397,6 +397,39 @@ you can copy rather than retype are in
 `profiles/` (`node`, `jvm`, `opencode`); `packaging/README.txt` lists what the
 download contains.
 
+#### Repeat one launch: the `launch` section
+
+A profile can also carry what a repeated launch would otherwise retype — the
+plugin, its policy file, the loopback opt-in — and the workload command itself:
+
+```json
+{
+  "meta": { "name": "blender-opencode", "version": "1.0.0", "schema_version": 1 },
+  "extends": ["opencode"],
+  "launch": {
+    "command": ["opencode", "--standalone"],
+    "plugins": ["mcp"],
+    "plugin_config": { "mcp": { "policy_file": "$USERPROFILE/.saife/mcp/default.json" } },
+    "allow_host_loopback": true
+  }
+}
+```
+
+```powershell
+saife run --profile blender-opencode
+```
+
+`launch` carries `command`, `plugins`, `plugin_config`, `allow_host_loopback`,
+`allow_lan`, `runner`, `no_capabilities`, `no_interactive` and `audit_strict`.
+CLI flags still layer on top (plugins append, a `--plugin-config` for the same
+key replaces the profile's value, booleans OR, a command after `--` replaces
+`launch.command`). The section is honoured **only inside**
+`%USERPROFILE%\.saife\profiles\`: a profile at any other path that carries one
+is refused, so cloning a repository cannot add host-side plugins or reach. An
+empty command line with no `launch.command` is exit 2. `saife profile show
+<name> --expanded` prints the resolved section; the full rules are in
+`docs/USER-GUIDE.md` §5.0a.
+
 `network.block_net: true` is equivalent to `--block-net`.
 `network.allow_domain` concatenates with `--allow-domain` CLI flags.
 `network.profile` is one of `none` (alias for `--block-net`), `minimal`

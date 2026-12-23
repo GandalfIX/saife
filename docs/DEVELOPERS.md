@@ -47,7 +47,7 @@ The tool is bin-only: there is no library target, so every test run is
 | `src/audit/` | chain core (`mod`), session-start leaf (`session_start`), `verify`, `show`, `filter` |
 | `src/runner/` | the build runner: request validation and path checks (`mod`), Engine API client and slot lifecycle (`docker`), the facade control surface (`server`), copy in/out (`sync`), the build state machine (`builds`) |
 | `src/sandbox/` | AppContainer specifics: `appcontainer`, `allowlist`, `spawn`, `dacl_journal`, `job` |
-| `src/profile.rs` | profile schema, load, merge, resolve; the `network` / `limits` slices and `Limits::session_budget()` |
+| `src/profile.rs` | profile schema, load, merge, resolve; the `network` / `limits` slices, `Limits::session_budget()`, and the store-only `launch` section (merged with the CLI flags in `run_inner`) |
 | `src/harnesses.rs` | curated agent harnesses: install locations, launch-readiness verdicts, the `--require` gate |
 | `src/setup.rs`, `security_groups.rs`, `signing.rs` | setup checks + elevation probe, group expansion, Ed25519 signing |
 | `src/bin/saife-launch.rs` | wrapper launcher: env, probe, child spawn, exit code |
@@ -64,7 +64,11 @@ The tool is bin-only: there is no library target, so every test run is
 
 ### 3.1 Common front half (`run_inner`)
 
-1. Resolve the profile and the network config (`net::resolve_network`).
+1. Resolve the profile, lay its `launch` section under the CLI flags
+   (`--plugin` appends, `--plugin-config` replaces a key, booleans OR, a CLI
+   command replaces `launch.command`), then resolve the network config
+   (`net::resolve_network`). The loopback refusal is decided here on the merged
+   values; a session with no command at all is exit 2.
 2. Resolve the backend: `--backend` or `cli::default_backend(feature_enabled)`,
    then `route_backend` (refuses a backend the binary cannot execute — exit 2).
 3. Open the audit writer and **arm** the session-start guard.

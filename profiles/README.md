@@ -4,7 +4,9 @@ Copy the one you need to `%USERPROFILE%\.saife\profiles\` and run
 `saife run --profile <name> --allow-cwd -- <command>`.
 
 Shipped here: `node.json`, `jvm.json` and `opencode.json` (the three a release bundle
-copies) plus `gradle-runner.json`, which is documented ahead of the runner. There is
+copies) plus `gradle-runner.json`, which is documented ahead of the runner, and
+`blender-opencode.json`, a sample of the `launch` section (opencode with the mcp
+plugin). There is
 **no** `claude-code.json`: Claude Code's filesystem needs have not been measured on this
 host, so `saife setup` reports that harness as "this build ships none; author it" and
 `--require claude` fails until one exists. `opencode.json` is the starting point — it
@@ -224,6 +226,32 @@ cannot open clipboard data (`GetClipboardData` → `ERROR_INVALID_HANDLE 6`), so
 the grant would do nothing. `--clipboard <none|read|write|all>` overrides the
 file for one run. The terminal's own selection/copy always works — it happens
 outside the session.
+
+## `blender-opencode.json` - the `launch` section
+
+```json
+{
+  "meta": { "name": "blender-opencode", "version": "1.0.0", "schema_version": 1 },
+  "extends": ["opencode"],
+  "launch": {
+    "command": ["opencode", "--standalone"],
+    "plugins": ["mcp"],
+    "plugin_config": { "mcp": { "policy_file": "$USERPROFILE/.saife/mcp/default.json" } },
+    "allow_host_loopback": true
+  }
+}
+```
+
+`launch` carries the options the command line would otherwise repeat for every
+run, plus the workload command, so `saife run --profile blender-opencode` is the
+whole launch. It is honoured only inside `%USERPROFILE%\.saife\profiles\` (copy
+the file there); a `launch` section anywhere else is refused. The plugin (`mcp`)
+must be installed under `%USERPROFILE%\.saife\plugins\mcp` and the policy file
+the one the plugin expects, so treat this sample as unverified until both exist -
+the profile itself only names them. `saife profile show blender-opencode
+--expanded` prints the resolved section. `plugin_config` values expand the profile
+variables except `$CWD` and `$SID` (both refused there: a host-side config file
+must not point at the workspace, and `$SID` has no value at load time).
 
 ## `opencode.json` - see the user guide
 

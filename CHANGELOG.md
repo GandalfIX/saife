@@ -6,6 +6,34 @@ follow `docs/design/versioning.md`: SemVer adapted to a containment product, whe
 a change that loosens a default is never a patch. While the project is 0.x, a
 minor release may break the profile schema; the error message names the fix.
 
+## [Unreleased]
+
+### Added
+
+- **Profile `launch` section — one name, one command line.** A profile can now carry
+  the per-launch options that were CLI-only plus the workload command:
+  `command`, `plugins`, `plugin_config`, `allow_host_loopback`, `allow_lan`,
+  `runner`, `no_capabilities`, `no_interactive`, `audit_strict`. `saife run --profile
+  blender-opencode` replaces the five-flag invocation. CLI flags still layer on top
+  (plugins append, a `--plugin-config` for the same key replaces the profile value,
+  booleans OR, a command after `--` replaces `launch.command`).
+- **The `launch` section is honoured only inside `%USERPROFILE%\.saife\profiles\`.**
+  A profile elsewhere that carries one is refused by name before anything spawns:
+  cloning a repository must not gain host-side plugin code or wider reach from
+  running `saife run` in it. Policy-only profiles outside the store load as before.
+- `profile show --expanded` prints the resolved `launch` section, and the audit root
+  records `launch_profile: <name>` when the profile supplied a launch option.
+- An empty command line with no `launch.command` (and no `--print-sid`) is now a
+  usage error (exit 2) instead of a silent exit 0.
+- A profile that opens loopback (`launch.allow_host_loopback`) beside
+  `network.block_net: true` is refused: the ADR-0007 check now runs on the merged
+  values, not only on the CLI flags. When the profile opened loopback, the
+  warning and the refusal name the profile field beside the flag-named text.
+- `launch.plugin_config` values expand the profile variables **except `$CWD` and
+  `$SID`**, which are refused: the value names a file the sidecar reads host-side,
+  `$CWD` is the workload-writable workspace (a checkout could replace its own
+  plugin policy) and `$SID` is never substituted there.
+
 ## [0.8.0] - 2026-12-23
 
 A new host-side capability: one `mcp` plugin hosts several MCP servers for a session

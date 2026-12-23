@@ -102,6 +102,12 @@ Each session gets its own supervisor, sidecar, upstream children and loopback po
 The same plugin install serves both. `/servers` answers with the entry names of the
 session's policy and nothing else.
 
+A repeated launch can carry `plugins: ["mcp"]` and
+`plugin_config: { "mcp": { "policy_file": "<path>" } }` in the profile's `launch`
+section instead (`docs/USER-GUIDE.md` §5.0a), so the session is
+`saife run --profile <name>`. The profile must live in
+`%USERPROFILE%\.saife\profiles\`; a `launch` section anywhere else is refused.
+
 ## Protocol
 
 The HTTP face (plain HTTP/1.0 on `127.0.0.1:$SIDECAR_PORT`, reached only through the

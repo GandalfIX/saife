@@ -120,6 +120,7 @@ fn show_profile_inner(name: &str, expanded: bool) -> Result<i32> {
             runner: resolve_runner_slice(&raw.runner),
             ui: resolve_ui_slice(&raw.ui),
             env: raw.env.clone().unwrap_or_default(),
+            launch: resolve_launch_slice(&raw.launch, &cwd)?,
         };
         let groups_expanded = expand_groups_for_show(&groups);
         println!("{}", to_expanded_json(&resolved, &groups_expanded));
@@ -190,6 +191,19 @@ pub fn to_expanded_json(
         // a profile that predates the section gets.
         "ui": {
             "clipboard": resolved.ui.clipboard.as_str(),
+        },
+        // The launch recipe, resolved: the command and the plugin config the
+        // run will use, so `--expanded` shows them before a session starts.
+        "launch": {
+            "command": resolved.launch.command,
+            "plugins": resolved.launch.plugins,
+            "plugin_config": resolved.launch.plugin_config,
+            "allow_host_loopback": resolved.launch.allow_host_loopback.unwrap_or(false),
+            "allow_lan": resolved.launch.allow_lan.unwrap_or(false),
+            "runner": resolved.launch.runner.unwrap_or(false),
+            "no_capabilities": resolved.launch.no_capabilities.unwrap_or(false),
+            "no_interactive": resolved.launch.no_interactive.unwrap_or(false),
+            "audit_strict": resolved.launch.audit_strict.unwrap_or(false),
         }
     });
     serde_json::to_string_pretty(&expanded).unwrap_or_else(|_| "{}".into())
@@ -922,6 +936,9 @@ pub struct ResolvedProfile {
     /// names (`PATH`, `PYTHONPATH`, `SAIFE_SESSION_SID`, the four proxy variables)
     /// cannot be overridden here: they carry the sandbox's own wiring.
     pub env: BTreeMap<String, String>,
+    /// The launch recipe the profile carries (`launch` section): options the
+    /// CLI would otherwise repeat for every run, and the workload command.
+    pub launch: LaunchSlice,
 }
 
 /// `"extends": "parent"` or `"extends": ["a", "b"]`. Untagged, so the single-parent
@@ -1001,6 +1018,10 @@ pub struct RawProfile {
     /// What the workload may do with the host's UI surface (see [`RawUi`]).
     #[serde(default)]
     pub ui: Option<RawUi>,
+    /// The launch recipe: per-run options and the workload command (see
+    /// [`RawLaunch`]).
+    #[serde(default)]
+    pub launch: Option<RawLaunch>,
     #[serde(default)]
     pub workdir: Option<Workdir>,
     /// Extra environment variables for the workload. Values are literal: this
@@ -1199,6 +1220,212 @@ fn resolve_ui_slice(raw: &Option<RawUi>) -> UiSlice {
     }
 }
 
+/// `launch` block: the per-launch options the CLI would otherwise carry, plus
+/// the workload command.
+///
+/// The operator's profile is the reusable unit, so the options that describe
+/// HOW one tool is launched belong there beside the policy: the plugin, its
+/// policy file, the loopback opt-in, the command line. Honoured only inside the
+/// profile store ([`profile_store_dir`]) - this section can name host-side
+/// plugin code and wider reach, and a profile tracked in a repository must not
+/// gain either from a `saife run` inside the clone (see [`load_raw_chain`]).
+///
+/// Every scalar is an `Option<bool>` so "the file stayed silent" stays distinct
+/// from "the file said false" while parents are merged.
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct RawLaunch {
+    /// The workload command, word by word. No shell and no quoting rules: these
+    /// are the words after `--`, handed to the same `CreateProcessW` path.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    /// Plugin names for this launch, spelled as `--plugin` takes them.
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    /// Per-plugin manifest config overrides:
+    /// `{ "<plugin>": { "<key>": "<value>" } }`. Values expand the profile
+    /// variable set, so a policy path can be `$USERPROFILE/...`; `$CWD` and
+    /// `$SID` are refused here, because the value names a file the plugin
+    /// sidecar reads host-side and the workspace is writable by the workload.
+    #[serde(default)]
+    pub plugin_config: BTreeMap<String, BTreeMap<String, String>>,
+    /// `--allow-host-loopback` for this launch (ADR-0007).
+    #[serde(default)]
+    pub allow_host_loopback: Option<bool>,
+    /// `--allow-lan` for this launch.
+    #[serde(default)]
+    pub allow_lan: Option<bool>,
+    /// `--runner` for this launch.
+    #[serde(default)]
+    pub runner: Option<bool>,
+    /// `--no-capabilities` for this launch.
+    #[serde(default)]
+    pub no_capabilities: Option<bool>,
+    /// `--no-interactive` for this launch.
+    #[serde(default)]
+    pub no_interactive: Option<bool>,
+    /// `--audit-strict` for this launch.
+    #[serde(default)]
+    pub audit_strict: Option<bool>,
+}
+
+/// The `launch` slice of a profile, after merging `extends` and expanding the
+/// variables in the `plugin_config` values.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LaunchSlice {
+    pub command: Option<Vec<String>>,
+    pub plugins: Vec<String>,
+    pub plugin_config: BTreeMap<String, BTreeMap<String, String>>,
+    pub allow_host_loopback: Option<bool>,
+    pub allow_lan: Option<bool>,
+    pub runner: Option<bool>,
+    pub no_capabilities: Option<bool>,
+    pub no_interactive: Option<bool>,
+    pub audit_strict: Option<bool>,
+}
+
+impl LaunchSlice {
+    /// Whether the profile's `launch` section set anything at all. The audit
+    /// leaf names the profile only when it did, so a stored launch and a typed
+    /// command line stay distinguishable in the log.
+    pub fn is_set(&self) -> bool {
+        self.command.as_ref().is_some_and(|c| !c.is_empty())
+            || !self.plugins.is_empty()
+            || !self.plugin_config.is_empty()
+            || self.allow_host_loopback.is_some()
+            || self.allow_lan.is_some()
+            || self.runner.is_some()
+            || self.no_capabilities.is_some()
+            || self.no_interactive.is_some()
+            || self.audit_strict.is_some()
+    }
+
+    /// The session's plugin list: the profile's names first, then the CLI's. A
+    /// name both name loads once.
+    pub fn effective_plugins(&self, cli: &[String]) -> Vec<String> {
+        dedupe_concat(self.plugins.clone(), cli.to_vec())
+    }
+
+    /// The `<plugin>.<key>=<value>` list the backend's override parser takes:
+    /// the profile's entries, with a CLI override of the same plugin and key
+    /// REPLACING the profile's value instead of colliding with it (the parser
+    /// refuses one key set twice, and the command line is the per-run word).
+    pub fn effective_plugin_config(&self, cli: &[String]) -> Vec<String> {
+        let cli_keys: Vec<&str> = cli
+            .iter()
+            .filter_map(|raw| raw.split_once('=').map(|(pair, _)| pair))
+            .collect();
+        let mut out: Vec<String> = Vec::new();
+        for (plugin, keys) in &self.plugin_config {
+            for (key, value) in keys {
+                let pair = format!("{plugin}.{key}");
+                if cli_keys.iter().any(|k| *k == pair) {
+                    continue;
+                }
+                out.push(format!("{pair}={value}"));
+            }
+        }
+        out.extend(cli.iter().cloned());
+        out
+    }
+}
+
+/// Tokens a `launch.plugin_config` value may not use.
+///
+/// The value names a config file the plugin sidecar reads HOST-side, outside
+/// the sandbox, so the two tokens that point at something the workload can
+/// write or that does not exist yet are refused:
+///
+/// * `$CWD` is the session workspace, which the workload can write. A profile
+///   that named a workspace file here would let a checkout replace its own
+///   plugin policy - the shape `--plugin-config` refuses to auto-discover.
+/// * `$SID` has no value when a profile loads and is never substituted into
+///   this section; it would reach the sidecar as the literal text `$SID`.
+///
+/// The other profile variables (`$USERPROFILE`, `$HOME`, `$LOCALAPPDATA`, ...)
+/// stay available, so a policy path remains machine-independent.
+const HOST_CONFIG_REFUSED_TOKENS: &[&str] = &["CWD", "SID"];
+
+/// Refuse a `plugin_config` value that uses one of
+/// [`HOST_CONFIG_REFUSED_TOKENS`], naming the entry, the token and the reason.
+fn refuse_host_config_tokens(plugin: &str, key: &str, value: &str) -> Result<()> {
+    let mut rest = value;
+    while let Some(at) = rest.find('$') {
+        let after = &rest[at + 1..];
+        let len = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .count();
+        if len == 0 {
+            rest = after;
+            continue;
+        }
+        let ident = &after[..len];
+        if HOST_CONFIG_REFUSED_TOKENS.contains(&ident) {
+            let why = match ident {
+                "CWD" => {
+                    "$CWD is the session workspace, which the workload can write, so a checkout \
+                     could replace its own plugin policy"
+                }
+                _ => "$SID has no value when a profile loads and is not substituted here",
+            };
+            bail!(
+                "launch.plugin_config `{plugin}.{key}` uses ${ident}: a plugin config value names \
+                 a file the plugin sidecar reads on the host, and {why}. Use an absolute path or \
+                 $USERPROFILE / $LOCALAPPDATA / ... instead."
+            );
+        }
+        rest = &after[len..];
+    }
+    Ok(())
+}
+
+/// Resolve the `launch` slice from the raw block.
+///
+/// `plugin_config` values expand the profile variable set (except the host-config
+/// tokens [`refuse_host_config_tokens`] names), and each entry goes through the
+/// same parser `--plugin-config` uses: a profile and a command line must not
+/// disagree about what a valid override is (a bad plugin label, an empty value
+/// or a control character is refused at load, naming the entry).
+fn resolve_launch_slice(raw: &Option<RawLaunch>, cwd: &Path) -> Result<LaunchSlice> {
+    let Some(l) = raw else {
+        return Ok(LaunchSlice::default());
+    };
+    let mut plugin_config: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (plugin, keys) in &l.plugin_config {
+        for (key, value) in keys {
+            refuse_host_config_tokens(plugin, key, value)?;
+            let expanded = expand_vars(value, cwd).with_context(|| {
+                format!("launch.plugin_config `{plugin}.{key}` value `{value}`")
+            })?;
+            let pair = format!("{plugin}.{key}={expanded}");
+            crate::plugin::parse_config_override(&pair).with_context(|| {
+                format!(
+                    "launch.plugin_config `{plugin}.{key}` is not a valid override \
+                     (the key set and the value are checked exactly as --plugin-config is)"
+                )
+            })?;
+            plugin_config
+                .entry(plugin.clone())
+                .or_default()
+                .insert(key.clone(), expanded);
+        }
+    }
+    Ok(LaunchSlice {
+        // An explicitly empty list is the same as no command: it can never
+        // launch anything, and `is_set` must not claim the profile named one.
+        command: l.command.clone().filter(|c| !c.is_empty()),
+        plugins: l.plugins.clone(),
+        plugin_config,
+        allow_host_loopback: l.allow_host_loopback,
+        allow_lan: l.allow_lan,
+        runner: l.runner,
+        no_capabilities: l.no_capabilities,
+        no_interactive: l.no_interactive,
+        audit_strict: l.audit_strict,
+    })
+}
+
 /// The set of top-level keys a v1 profile accepts. Used by
 /// [`suggest_unknown_key`] to emit "Did you mean X?" hints (AC-5.13).
 pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
@@ -1210,6 +1437,7 @@ pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "limits",
     "runner",
     "ui",
+    "launch",
     "workdir",
 ];
 
@@ -1355,6 +1583,7 @@ pub fn load_and_resolve(name: &str, cwd: &Path) -> Result<ResolvedProfile> {
         runner: resolve_runner_slice(&raw.runner),
         ui: resolve_ui_slice(&raw.ui),
         env: raw.env.clone().unwrap_or_default(),
+        launch: resolve_launch_slice(&raw.launch, cwd)?,
     })
 }
 
@@ -1389,6 +1618,23 @@ fn load_raw_chain(
     let raw: RawProfile = serde_json::from_str(&text)
         .map_err(with_suggestion)
         .with_context(|| format!("parse profile {}", path.display()))?;
+
+    // The `launch` section is the one part of a profile that acts host-side on
+    // its own: it names plugin code the supervisor spawns outside the sandbox
+    // and options that widen the session. A profile can be tracked in a
+    // repository, and cloning that repository must not gain any of it - so the
+    // section is honoured only from the operator's own store. Refused rather
+    // than ignored: a session that silently dropped `plugins` would start
+    // without the tools the operator's file named.
+    if raw.launch.is_some() && !profile_in_store(&path) {
+        let store = profile_store_dir();
+        bail!(
+            "launch section in {} is refused: a `launch` section is honoured only inside {} \
+             (the profile store). Copy the file there, or pass the options on the command line.",
+            path.display(),
+            store.display()
+        );
+    }
 
     let display = raw
         .meta
@@ -1439,6 +1685,12 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
     // Env values merge per name; the parent that defined a name is kept so a
     // disagreement can name both sides.
     let mut env_map: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut launch_plugins: Vec<String> = Vec::new();
+    let mut launch_plugin_config: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let mut launch_command: Vec<(String, Vec<String>)> = Vec::new();
+    // One map for the six launch booleans, keyed by the refusal key: a seventh
+    // key cannot leave a column half-wired.
+    let mut launch_flags: BTreeMap<&'static str, Vec<(String, bool)>> = BTreeMap::new();
 
     for (spelled, part) in parts {
         // The refusal must name the PARENT, not the spelling: a profile reached as
@@ -1512,6 +1764,45 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
         {
             clipboard.push((n.to_string(), v));
         }
+        if let Some(l) = &part.launch {
+            launch_plugins.extend(l.plugins.iter().cloned());
+            for (plugin, keys) in &l.plugin_config {
+                for (key, value) in keys {
+                    let k = (plugin.clone(), key.clone());
+                    match launch_plugin_config.get(&k) {
+                        Some((first_name, first_value)) if first_value != value => {
+                            bail!(
+                                "`launch.plugin_config.{plugin}.{key}` conflicts between parents \
+                                 `{first_name}` and `{n}`: {first_value} vs {value} - set it in the \
+                                 child to choose, or make the parents agree"
+                            );
+                        }
+                        Some(_) => {}
+                        None => {
+                            launch_plugin_config.insert(k, (n.to_string(), value.clone()));
+                        }
+                    }
+                }
+            }
+            if let Some(cmd) = &l.command {
+                launch_command.push((n.to_string(), cmd.clone()));
+            }
+            for (key, value) in [
+                ("launch.allow_host_loopback", l.allow_host_loopback),
+                ("launch.allow_lan", l.allow_lan),
+                ("launch.runner", l.runner),
+                ("launch.no_capabilities", l.no_capabilities),
+                ("launch.no_interactive", l.no_interactive),
+                ("launch.audit_strict", l.audit_strict),
+            ] {
+                if let Some(v) = value {
+                    launch_flags
+                        .entry(key)
+                        .or_default()
+                        .push((n.to_string(), v));
+                }
+            }
+        }
     }
 
     // The child decides first: a profile that sets the value itself never sees its
@@ -1563,6 +1854,54 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
         })
     };
 
+    // The child decides first here too: a launch scalar the child sets is its
+    // own, and only the keys it leaves unset must be agreed by the parents.
+    let child_launch = child.launch.as_ref();
+    let pick = |key: &str, own: Option<bool>| -> Result<Option<bool>> {
+        match own {
+            Some(v) => Ok(Some(v)),
+            None => agree(key, launch_flags.get(key).map(Vec::as_slice).unwrap_or(&[])),
+        }
+    };
+    let launch_has_any = !launch_plugins.is_empty()
+        || !launch_plugin_config.is_empty()
+        || !launch_command.is_empty()
+        || !launch_flags.is_empty();
+    let launch = if !launch_has_any {
+        None
+    } else {
+        let mut merged_cfg: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for ((plugin, key), (_, value)) in launch_plugin_config {
+            merged_cfg.entry(plugin).or_default().insert(key, value);
+        }
+        Some(RawLaunch {
+            command: match child_launch.and_then(|l| l.command.clone()) {
+                Some(v) => Some(v),
+                None => agree_values("launch.command", &launch_command)?,
+            },
+            plugins: dedupe_vec(launch_plugins),
+            plugin_config: merged_cfg,
+            allow_host_loopback: pick(
+                "launch.allow_host_loopback",
+                child_launch.and_then(|l| l.allow_host_loopback),
+            )?,
+            allow_lan: pick("launch.allow_lan", child_launch.and_then(|l| l.allow_lan))?,
+            runner: pick("launch.runner", child_launch.and_then(|l| l.runner))?,
+            no_capabilities: pick(
+                "launch.no_capabilities",
+                child_launch.and_then(|l| l.no_capabilities),
+            )?,
+            no_interactive: pick(
+                "launch.no_interactive",
+                child_launch.and_then(|l| l.no_interactive),
+            )?,
+            audit_strict: pick(
+                "launch.audit_strict",
+                child_launch.and_then(|l| l.audit_strict),
+            )?,
+        })
+    };
+
     Ok(RawProfile {
         meta: parts.first().and_then(|(_, p)| p.meta.clone()),
         extends: None,
@@ -1605,6 +1944,7 @@ fn merge_parent_set(parts: &[(String, RawProfile)], child: &RawProfile) -> Resul
             },
         }),
         workdir: None,
+        launch,
         env: if env_map.is_empty() {
             None
         } else {
@@ -1639,6 +1979,26 @@ fn agree<T: PartialEq + std::fmt::Display + Clone>(
     Ok(Some((*first).clone()))
 }
 
+/// [`agree`] for a value with no `Display` (the launch command is a list of
+/// words): the same rule and the same refusal shape, printed with `{:?}`.
+fn agree_values<T: PartialEq + std::fmt::Debug + Clone>(
+    key: &str,
+    values: &[(String, T)],
+) -> Result<Option<T>> {
+    let Some((first_name, first)) = values.first() else {
+        return Ok(None);
+    };
+    for (name, value) in &values[1..] {
+        if value != first {
+            bail!(
+                "`{key}` conflicts between parents `{first_name}` and `{name}`: {first:?} vs \
+                 {value:?} — set it in the child to choose, or make the parents agree"
+            );
+        }
+    }
+    Ok(Some(first.clone()))
+}
+
 fn dedupe_vec(items: Vec<String>) -> Vec<String> {
     items
         .into_iter()
@@ -1661,6 +2021,19 @@ pub(crate) fn profile_store_dir() -> PathBuf {
 /// missing while naming the exact file to create.
 pub(crate) fn profile_file(name: &str) -> PathBuf {
     profile_store_dir().join(format!("{name}.json"))
+}
+
+/// Whether `path` is inside the operator profile store. Both sides are
+/// canonicalized, so a `..` segment, a junction or a different drive spelling
+/// cannot step around the boundary the `launch` section is held to.
+fn profile_in_store(path: &Path) -> bool {
+    let Ok(store) = std::fs::canonicalize(profile_store_dir()) else {
+        return false;
+    };
+    let Ok(file) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    path_covers(&store, &file)
 }
 
 /// Resolve a profile name to a file path.
@@ -1793,6 +2166,36 @@ fn merge_profiles(parent: RawProfile, child: RawProfile) -> RawProfile {
         (None, Some(c)) => Some(c),
         (None, None) => None,
     };
+    // `launch`: the child's command REPLACES the parent's whole line (joining
+    // two command lines would be a third program nobody wrote); the plugin list
+    // concatenates like every other list; `plugin_config` merges per key with
+    // the child winning; scalars are the child's, or the parent's when the
+    // child left them unset.
+    let launch = match (parent.launch, child.launch) {
+        (Some(p), Some(c)) => {
+            let mut plugin_config = p.plugin_config;
+            for (plugin, keys) in c.plugin_config {
+                let entry = plugin_config.entry(plugin).or_default();
+                for (key, value) in keys {
+                    entry.insert(key, value);
+                }
+            }
+            Some(RawLaunch {
+                command: c.command.or(p.command),
+                plugins: dedupe_concat(p.plugins, c.plugins),
+                plugin_config,
+                allow_host_loopback: c.allow_host_loopback.or(p.allow_host_loopback),
+                allow_lan: c.allow_lan.or(p.allow_lan),
+                runner: c.runner.or(p.runner),
+                no_capabilities: c.no_capabilities.or(p.no_capabilities),
+                no_interactive: c.no_interactive.or(p.no_interactive),
+                audit_strict: c.audit_strict.or(p.audit_strict),
+            })
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
     RawProfile {
         meta: child.meta.or(parent.meta),
         extends: None, // chain already resolved
@@ -1817,6 +2220,7 @@ fn merge_profiles(parent: RawProfile, child: RawProfile) -> RawProfile {
             (None, None) => None,
         },
         workdir: child.workdir.or(parent.workdir),
+        launch,
         env,
     }
 }
@@ -2705,6 +3109,7 @@ mod tests {
             runner: RunnerSyncSlice::default(),
             ui: UiSlice::default(),
             env: Default::default(),
+            launch: LaunchSlice::default(),
         };
         let groups_expanded: Vec<(String, Vec<PathBuf>)> =
             vec![("python_runtime".into(), vec![PathBuf::from(r"C:\Py312")])];
@@ -2943,6 +3348,7 @@ mod tests {
             runner: RunnerSyncSlice::default(),
             ui: UiSlice::default(),
             env: Default::default(),
+            launch: LaunchSlice::default(),
         };
         let json = to_expanded_json(&resolved, &[]);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -3142,6 +3548,7 @@ mod tests {
             runner: RunnerSyncSlice::default(),
             ui: UiSlice::default(),
             env: Default::default(),
+            launch: LaunchSlice::default(),
         };
         let v: serde_json::Value = serde_json::from_str(&to_expanded_json(&resolved, &[])).unwrap();
         assert_eq!(v["limits"]["prompt_timeout_secs"], 30);
@@ -3754,6 +4161,7 @@ mod tests {
             "docs/USER-GUIDE.md",
             "docs/FAQ.md",
             "docs/DEVELOPERS.md",
+            "docs/RECIPES.md",
             "profiles/README.md",
         ];
         let dir = temp_dir("doc-examples");
@@ -3809,7 +4217,11 @@ mod tests {
                 if value.get("meta").is_none() {
                     continue;
                 }
-                let file = dir.join(format!("{}-{n}.json", doc.replace(['/', '.'], "_")));
+                // Written INTO the temp store: a profile carrying a `launch`
+                // section is honoured only inside `%USERPROFILE%\.saife\profiles`,
+                // so an example kept outside it would fail on the boundary
+                // rather than on its content.
+                let file = shipped.join(format!("{}-{n}.json", doc.replace(['/', '.'], "_")));
                 std::fs::write(&file, body).unwrap();
                 let loaded = load_and_resolve(file.to_str().unwrap(), &dir);
                 assert!(
@@ -4496,6 +4908,396 @@ mod tests {
         assert!(
             format!("{err}").contains("ui.clipboard"),
             "the refusal names the key: {err}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // The `launch` section
+    // ------------------------------------------------------------------
+
+    fn parse(raw: &str) -> RawProfile {
+        serde_json::from_str(raw).expect("profile JSON parses")
+    }
+
+    /// The recipe the section exists for: one opencode session with the mcp
+    /// plugin, a policy file path that carries a variable, and the loopback
+    /// opt-in - everything the operator otherwise retypes per launch.
+    fn launch_profile_json(name: &str) -> String {
+        format!(
+            r#"{{
+            "meta": {{"name": "{name}", "version": "1.0.0", "schema_version": 1}},
+            "launch": {{
+                "command": ["opencode", "--standalone"],
+                "plugins": ["mcp"],
+                "plugin_config": {{"mcp": {{"policy_file": "$USERPROFILE/.saife/mcp/blender-mcp.json"}}}},
+                "allow_host_loopback": true
+            }}
+        }}"#
+        )
+    }
+
+    /// Every documented key parses with its own type, and a misspelled one is
+    /// refused like any other section (`deny_unknown_fields` stays on).
+    #[test]
+    fn launch_parses_every_key_and_an_unknown_key_is_refused() {
+        let raw = parse(
+            r#"{"meta":{"name":"x","schema_version":1},"launch":{
+                "command":["opencode","--standalone"],
+                "plugins":["mcp","gh-gateway"],
+                "plugin_config":{"mcp":{"policy_file":"C:/p.json"}},
+                "allow_host_loopback":true,"allow_lan":false,"runner":true,
+                "no_capabilities":true,"no_interactive":true,"audit_strict":true}}"#,
+        );
+        let l = raw.launch.expect("launch present");
+        assert_eq!(
+            l.command,
+            Some(vec!["opencode".to_string(), "--standalone".to_string()])
+        );
+        assert_eq!(l.plugins, vec!["mcp".to_string(), "gh-gateway".to_string()]);
+        assert_eq!(l.plugin_config["mcp"]["policy_file"], "C:/p.json");
+        assert_eq!(l.allow_host_loopback, Some(true));
+        assert_eq!(l.allow_lan, Some(false));
+        assert_eq!(l.runner, Some(true));
+        assert_eq!(l.no_capabilities, Some(true));
+        assert_eq!(l.no_interactive, Some(true));
+        assert_eq!(l.audit_strict, Some(true));
+
+        let err = serde_json::from_str::<RawProfile>(
+            r#"{"meta":{"name":"x","schema_version":1},"launch":{"comand":["x"]}}"#,
+        )
+        .expect_err("a misspelled launch key must fail closed like every other section");
+        assert!(format!("{err}").contains("comand"), "{err}");
+    }
+
+    /// The merge rule across `extends`: the child's command REPLACES its
+    /// parent's whole line, plugin lists concatenate, `plugin_config` merges
+    /// per key, and a scalar uses `Option` so a parent's explicit `false` is
+    /// not lost to "unset".
+    #[test]
+    fn launch_merges_child_command_as_a_whole_and_concatenates_plugins() {
+        let parent = parse(
+            r#"{"meta":{"name":"p","schema_version":1},"launch":{
+                "command":["opencode"],"plugins":["mcp"],
+                "plugin_config":{"mcp":{"policy_file":"C:/p.json","timeout_s":"30"}},
+                "allow_host_loopback":true,"audit_strict":false}}"#,
+        );
+        let child = parse(
+            r#"{"meta":{"name":"c","schema_version":1},"launch":{
+                "command":["opencode","--standalone"],"plugins":["gh-gateway"],
+                "plugin_config":{"mcp":{"policy_file":"C:/c.json"}}}}"#,
+        );
+        let merged = merge_profiles(parent, child);
+        let l = merged.launch.expect("launch survives the merge");
+        assert_eq!(
+            l.command,
+            Some(vec!["opencode".to_string(), "--standalone".to_string()]),
+            "the child's command replaces the parent line, it does not extend it or join it"
+        );
+        assert_eq!(
+            l.plugins,
+            vec!["mcp".to_string(), "gh-gateway".to_string()],
+            "plugins concatenate, parent first"
+        );
+        assert_eq!(
+            l.plugin_config["mcp"]["policy_file"], "C:/c.json",
+            "the child wins per key"
+        );
+        assert_eq!(
+            l.plugin_config["mcp"]["timeout_s"], "30",
+            "a key the child left alone stays"
+        );
+        assert_eq!(
+            l.allow_host_loopback,
+            Some(true),
+            "an unset child scalar keeps the parent's"
+        );
+        assert_eq!(
+            l.audit_strict,
+            Some(false),
+            "an explicit parent false survives as false, never as None"
+        );
+    }
+
+    /// Two parents that disagree on a launch scalar need the child to choose;
+    /// the refusal names the key, and a child that sets it is never refused.
+    #[test]
+    fn launch_parent_disagreement_needs_a_child_value() {
+        let disagree_flag = |a_flag: bool, a_cmd: &str, b_flag: bool, b_cmd: &str| {
+            let a = parse(&format!(
+                r#"{{"meta":{{"name":"a","schema_version":1}},"launch":{{"allow_host_loopback":{a_flag},"command":["{a_cmd}"]}}}}"#
+            ));
+            let b = parse(&format!(
+                r#"{{"meta":{{"name":"b","schema_version":1}},"launch":{{"allow_host_loopback":{b_flag},"command":["{b_cmd}"]}}}}"#
+            ));
+            (a, b)
+        };
+        let silent = parse(r#"{"meta":{"name":"c","schema_version":1}}"#);
+
+        let (a, b) = disagree_flag(true, "tool", false, "tool");
+        let err = merge_parent_set(&[("a".into(), a), ("b".into(), b)], &silent)
+            .expect_err("parents that disagree on a launch scalar must not silently pick one");
+        assert!(
+            format!("{err}").contains("launch.allow_host_loopback"),
+            "the refusal names the key: {err}"
+        );
+
+        let (a, b) = disagree_flag(true, "tool-a", true, "tool-b");
+        let err = merge_parent_set(&[("a".into(), a), ("b".into(), b)], &silent)
+            .expect_err("two commands are two different programs");
+        assert!(
+            format!("{err}").contains("launch.command"),
+            "the refusal names the key: {err}"
+        );
+
+        let (a, b) = disagree_flag(true, "tool-a", false, "tool-b");
+        let deciding = parse(
+            r#"{"meta":{"name":"c","schema_version":1},"launch":{"allow_host_loopback":true,"command":["tool-c"]}}"#,
+        );
+        let merged = merge_parent_set(&[("a".into(), a), ("b".into(), b)], &deciding)
+            .expect("a child that settles both keys is never refused");
+        let l = merged.launch.expect("launch present");
+        assert_eq!(l.allow_host_loopback, Some(true));
+        assert_eq!(l.command, Some(vec!["tool-c".to_string()]));
+    }
+
+    /// The trust boundary: a launch section is honoured only inside the
+    /// operator profile store. The same file outside it is refused by name
+    /// (the store is printed), and a policy-only profile outside the store
+    /// keeps working exactly as before.
+    #[test]
+    fn a_launch_section_is_honoured_only_inside_the_profile_store() {
+        let root = temp_dir("launch-store");
+        let store = root.join("store");
+        let profiles = store.join(".saife").join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            profiles.join("blender-opencode.json"),
+            launch_profile_json("blender-opencode"),
+        )
+        .unwrap();
+        let outside = root.join("repo").join("profiles");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("blender-opencode.json"),
+            launch_profile_json("blender-opencode"),
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("policy-only.json"),
+            r#"{"meta":{"name":"policy-only","schema_version":1},"filesystem":{"allow":["$CWD"]}}"#,
+        )
+        .unwrap();
+
+        let _env = crate::env_lock();
+        let saved = std::env::var_os("USERPROFILE");
+        unsafe {
+            std::env::set_var("USERPROFILE", &store);
+        }
+        let inside = load_and_resolve("blender-opencode", &root);
+        let refused = load_and_resolve(
+            outside.join("blender-opencode.json").to_str().unwrap(),
+            &root,
+        );
+        let policy_only =
+            load_and_resolve(outside.join("policy-only.json").to_str().unwrap(), &root);
+
+        match saved {
+            Some(v) => unsafe { std::env::set_var("USERPROFILE", v) },
+            None => unsafe { std::env::remove_var("USERPROFILE") },
+        }
+
+        let resolved = inside.expect("a store profile's launch section loads");
+        assert_eq!(
+            resolved.launch.command,
+            Some(vec!["opencode".to_string(), "--standalone".to_string()])
+        );
+        assert_eq!(resolved.launch.plugins, vec!["mcp".to_string()]);
+        let policy = &resolved.launch.plugin_config["mcp"]["policy_file"];
+        assert!(
+            policy.starts_with(&store.display().to_string())
+                && policy.contains("mcp")
+                && policy.ends_with("blender-mcp.json"),
+            "$USERPROFILE expanded to the store: {policy}"
+        );
+        assert_eq!(resolved.launch.allow_host_loopback, Some(true));
+
+        let err = match refused {
+            Ok(_) => panic!("a launch section outside the store must be refused, not obeyed"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("launch section") && err.contains("is refused"),
+            "the refusal names what it refused: {err}"
+        );
+        assert!(
+            err.contains(".saife"),
+            "the refusal prints the store the file belongs in: {err}"
+        );
+
+        let ok = policy_only.expect("a policy-only profile outside the store keeps working");
+        assert!(!ok.launch.is_set());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `plugin_config` values take the same closed variable set as filesystem
+    /// paths (unknown token = hard error), and each entry is validated exactly
+    /// as `--plugin-config` validates it.
+    #[test]
+    fn launch_plugin_config_expands_variables_and_refuses_a_bad_entry() {
+        let root = temp_dir("launch-cfg");
+        let store = root.join("store");
+        let profiles = store.join(".saife").join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            profiles.join("good.json"),
+            r#"{"meta":{"name":"good","schema_version":1},"launch":{"plugin_config":{"mcp":{"policy_file":"$USERPROFILE/.saife/mcp/x.json"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("bad-token.json"),
+            r#"{"meta":{"name":"bad-token","schema_version":1},"launch":{"plugin_config":{"mcp":{"policy_file":"$NOPE/x.json"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("bad-key.json"),
+            r#"{"meta":{"name":"bad-key","schema_version":1},"launch":{"plugin_config":{"mcp":{"PolicyFile":"x.json"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("bad-cwd.json"),
+            r#"{"meta":{"name":"bad-cwd","schema_version":1},"launch":{"plugin_config":{"mcp":{"policy_file":"$CWD/pol.json"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("bad-sid.json"),
+            r#"{"meta":{"name":"bad-sid","schema_version":1},"launch":{"plugin_config":{"mcp":{"policy_file":"$SID/pol.json"}}}}"#,
+        )
+        .unwrap();
+
+        let _env = crate::env_lock();
+        let saved = std::env::var_os("USERPROFILE");
+        unsafe {
+            std::env::set_var("USERPROFILE", &store);
+        }
+        let good = load_and_resolve("good", &root);
+        let bad_token = load_and_resolve("bad-token", &root);
+        let bad_key = load_and_resolve("bad-key", &root);
+        let bad_cwd = load_and_resolve("bad-cwd", &root);
+        let bad_sid = load_and_resolve("bad-sid", &root);
+
+        match saved {
+            Some(v) => unsafe { std::env::set_var("USERPROFILE", v) },
+            None => unsafe { std::env::remove_var("USERPROFILE") },
+        }
+
+        let good = good.expect("a valid plugin_config entry loads");
+        let expanded = &good.launch.plugin_config["mcp"]["policy_file"];
+        assert!(
+            expanded.starts_with(&store.display().to_string())
+                && expanded.contains("mcp")
+                && expanded.ends_with("x.json"),
+            "the variable expanded: {expanded}"
+        );
+        let err = match bad_token {
+            Ok(_) => panic!("an unknown token must be a hard error, as in a filesystem path"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("NOPE"), "the refusal names the token: {err}");
+        let err = match bad_key {
+            Ok(_) => panic!("a key that is not a lowercase label must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("launch.plugin_config"),
+            "the refusal names the section entry: {err}"
+        );
+        let err = match bad_cwd {
+            Ok(_) => panic!(
+                "$CWD is the session workspace, which the workload can write; a plugin config \
+                 value must refuse it"
+            ),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("launch.plugin_config") && err.contains("$CWD"),
+            "the refusal names the entry and the token: {err}"
+        );
+        assert!(
+            err.contains("sidecar"),
+            "and says why a plugin config value is held to this: {err}"
+        );
+        let err = match bad_sid {
+            Ok(_) => panic!("$SID is never substituted here; the value must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("$SID"), "the refusal names the token: {err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The CLI layers on top: `--plugin` appends, a `--plugin-config` for the
+    /// same plugin and key replaces the profile's value (it must not collide
+    /// with it, the parser refuses a key set twice), and a profile key the
+    /// command line did not name stays.
+    #[test]
+    fn cli_plugins_append_and_a_cli_override_replaces_the_profile_value() {
+        let launch = LaunchSlice {
+            plugins: vec!["mcp".into()],
+            plugin_config: BTreeMap::from([(
+                "mcp".to_string(),
+                BTreeMap::from([
+                    ("policy_file".to_string(), "C:/profile.json".to_string()),
+                    ("timeout_s".to_string(), "30".to_string()),
+                ]),
+            )]),
+            ..Default::default()
+        };
+        let plugins = launch.effective_plugins(&["mcp".to_string(), "gh-gateway".to_string()]);
+        assert_eq!(
+            plugins,
+            vec!["mcp".to_string(), "gh-gateway".to_string()],
+            "a name both name loads once"
+        );
+        let cfg = launch.effective_plugin_config(&["mcp.policy_file=C:/cli.json".to_string()]);
+        assert_eq!(
+            cfg,
+            vec![
+                "mcp.timeout_s=30".to_string(),
+                "mcp.policy_file=C:/cli.json".to_string()
+            ],
+            "the CLI value replaces the profile's and the other key stays"
+        );
+    }
+
+    #[test]
+    fn expanded_profile_prints_the_resolved_launch_section() {
+        let resolved = ResolvedProfile {
+            name: "blender-opencode".into(),
+            launch: LaunchSlice {
+                command: Some(vec!["opencode".into(), "--standalone".into()]),
+                plugins: vec!["mcp".into()],
+                plugin_config: BTreeMap::from([(
+                    "mcp".to_string(),
+                    BTreeMap::from([("policy_file".to_string(), "C:/mcp.json".to_string())]),
+                )]),
+                allow_host_loopback: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::from_str(&to_expanded_json(&resolved, &[])).unwrap();
+        assert_eq!(v["launch"]["command"][0], "opencode");
+        assert_eq!(v["launch"]["command"][1], "--standalone");
+        assert_eq!(v["launch"]["plugins"][0], "mcp");
+        assert_eq!(
+            v["launch"]["plugin_config"]["mcp"]["policy_file"],
+            "C:/mcp.json"
+        );
+        assert_eq!(v["launch"]["allow_host_loopback"], true);
+        assert_eq!(
+            v["launch"]["allow_lan"], false,
+            "an unset scalar prints as the default it resolves to"
         );
     }
 }

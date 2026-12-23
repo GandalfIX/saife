@@ -70,7 +70,9 @@ Session model:
               host is prompted for when a desktop is available and refused
               otherwise; --block-net removes the network entirely.
   Plugins     host-side sidecars reachable only at http://<mount>.sandbox.invalid/
-              (--plugin <name>, --plugin-dir <path>).
+              (--plugin <name>, --plugin-dir <path>).  A profile's launch
+              section (store-only) may carry the plugin, the session options
+              and the workload command.
   Audit       every session writes a signed, hash-chained log.
 
 Exit codes:
