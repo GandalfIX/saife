@@ -4132,6 +4132,7 @@ mod tests {
             "docs/USER-GUIDE.md",
             "docs/FAQ.md",
             "docs/DEVELOPERS.md",
+            "docs/RECIPES.md",
             "profiles/README.md",
         ];
         let dir = temp_dir("doc-examples");
