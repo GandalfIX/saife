@@ -553,6 +553,70 @@ limit: an out-of-range value warns and falls back to the default. A session that
 stops doing anything still holds its deadline, so a seven-day term is a backstop
 for a run you meant to leave going, not a substitute for supervising it.
 
+### 5.0a The launch section — one name, one command line
+
+Everything that describes HOW one tool is launched — the plugin, its policy file,
+the loopback opt-in, the workload command — can live in the profile's `launch`
+section, next to the policy it belongs with. A repeated launch is then one short
+command line:
+
+```json
+{
+  "meta": { "name": "blender-opencode", "version": "1.0.0", "schema_version": 1 },
+  "extends": ["opencode"],
+  "launch": {
+    "command": ["opencode", "--standalone"],
+    "plugins": ["mcp"],
+    "plugin_config": {
+      "mcp": { "policy_file": "$USERPROFILE/.saife/mcp/default.json" }
+    },
+    "allow_host_loopback": true
+  }
+}
+```
+
+```powershell
+saife run --profile blender-opencode
+```
+
+The child inherits the whole `opencode` policy through `extends`; the `launch`
+section adds only the launch. The command is the program and its arguments word
+by word: no shell and no quoting rules, the same `CreateProcessW` path the words
+after `--` take. When the tool renames a flag, the edit is one line in your own
+file — nothing about one vendor's flags is compiled into the binary.
+
+The section carries these keys, each the profile form of one `saife run` flag:
+`command` (the words after `--`), `plugins` (`--plugin`), `plugin_config`
+(`--plugin-config`, written `{ "plugin": { "key": "value" } }`, values taking the
+same `$VAR` set as paths), `allow_host_loopback`, `allow_lan`, `runner`,
+`no_capabilities`, `no_interactive` and `audit_strict`. `--expose-credential`,
+`--plugin-dir` and `--backend` stay on the command line: an exposure is a loud
+per-session decision, and the other two describe host code and host state.
+
+The command line still wins. `--plugin` appends to the profile's list,
+`--plugin-config` for the same plugin and key replaces the profile's value, a
+boolean flag ORs with the profile (a flag can add an opt-in; no flag removes
+one), and a command after `--` REPLACES `launch.command` whole. An empty command
+line with neither a `--` command nor `launch.command` is a usage error, not the
+silent exit 0 an empty command list used to give.
+
+**The `launch` section is honoured only inside `%USERPROFILE%\.saife\profiles\`.**
+A profile at any other path (a tracked sample, a cloned repository) that carries
+one is refused, naming the store. The section can name host-side plugin code and
+wider reach, and cloning a repository must not gain either from running
+`saife run` in it — the same rule as `--plugin-dir` and the refusal of relative
+profile paths. A policy-only profile outside the store loads exactly as before.
+
+Across `extends`: the child's `command` replaces its parent's; `plugins`
+concatenate; `plugin_config` merges per key with the child winning; a boolean
+left unset by the child follows its parent, and parents that disagree on one
+need the child to choose.
+
+`saife profile show <name> --expanded` prints the resolved launch section, and the
+session's audit root records `launch_profile: <name>` when the profile supplied
+any launch option — so a stored launch and a typed command line are
+distinguishable in the log.
+
 ### 5.1 Ready-made profiles
 
 `profiles/` in the repository ships working samples with the reasoning for every
@@ -563,6 +627,7 @@ path and host, and the verified status of each:
 | `node.json` | Node.js, npm (cache, global prefix, nvm trees) | `npm install` + `require` inside the sandbox |
 | `jvm.json` | JDK, Gradle, Maven (`~/.gradle`, `~/.m2`) | `javac`/`java` yes; **Gradle no** — its daemon needs loopback |
 | `opencode.json` | the opencode TUI and its state directories | TUI renders, keys work, model round-trip |
+| `blender-opencode.json` | `opencode.json` plus a `launch` section: the mcp plugin, its policy file, loopback | sample; the mcp plugin and the policy file must be installed first |
 
 Copy one to `%USERPROFILE%\.saife\profiles\` and use `--profile <name>`. Two
 Windows facts they document: batch shims (`npm`, `gradle`, `mvn`, `npx`) need

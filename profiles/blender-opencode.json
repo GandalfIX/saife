@@ -1,0 +1,26 @@
+{
+  "meta": {
+    "name": "blender-opencode",
+    "version": "1.0.0",
+    "description": "opencode with the mcp plugin and a Blender MCP policy (launch section sample)",
+    "schema_version": 1
+  },
+  "extends": [
+    "opencode"
+  ],
+  "launch": {
+    "command": [
+      "opencode",
+      "--standalone"
+    ],
+    "plugins": [
+      "mcp"
+    ],
+    "plugin_config": {
+      "mcp": {
+        "policy_file": "$USERPROFILE/.saife/mcp/default.json"
+      }
+    },
+    "allow_host_loopback": true
+  }
+}
