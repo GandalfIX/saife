@@ -2,6 +2,8 @@ pub mod allowlist;
 pub mod appcontainer;
 pub mod dacl_journal;
 pub mod job;
+#[cfg(feature = "mxc-backend")]
+pub mod shims;
 pub mod spawn;
 
 pub use appcontainer::{create_session, grant_access, build_env_block};

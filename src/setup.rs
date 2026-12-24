@@ -216,6 +216,8 @@ fn mxc_tier_line() -> String {
         let input = mxc::MxcSessionInput {
             command: "cmd /c echo saife-setup-probe".to_string(),
             working_directory: Some(cwd_text.clone()),
+            // The tier probe launches a fixed command: no session shim directory.
+            prepend_path: None,
             environment: Vec::new(),
             filesystem: mxc::MxcFilesystemInput {
                 readwrite_paths: vec![cwd_text],

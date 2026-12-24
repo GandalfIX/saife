@@ -792,4 +792,33 @@ opencode entry.
 there. You can isolate per client scope by writing one profile per scope. A
 separate root for every single `saife run`, chosen automatically, needs `$SID`
 substitution in `env` and grants; that is not in this build.
+## Why does opencode's `grep`/`glob` hang inside the sandbox on Windows?
+
+Symptom: the model call succeeds, but the first broad `grep` or `glob` tool call stays
+`running` forever (an interrupt records `Tool execution interrupted: grep`), so the
+session looks stuck after the first LLM response. Narrow searches finish normally.
+
+Cause: when a grep/glob result is truncated or times out, opencode kills the still-running
+`rg.exe` with `cmd /d /s /c "taskkill /pid <pid> /T /F"` through a `child_process.exec`
+pipe that is never closed. Inside the `mxc` BaseContainer tier `taskkill` cannot work at
+all: with stdin on an open pipe it waits at a credential prompt forever, and with stdin at
+NUL it fails at once with rc=1. It cannot terminate even a child the same session
+started. The AppContainer backend was measured without the hang.
+
+Fix: every `mxc` session writes `taskkill.cmd` into `<cwd>\.sandbox\<sid>\bin\` and
+puts that directory first on the session PATH. The shim calls the real `taskkill.exe` with
+stdin from NUL and returns the tool's own exit code (plus one `[saife]` line on stderr
+saying why). The call fails in milliseconds, and opencode falls back to its own
+`proc.kill()` (`TerminateProcess`), which works in the session. The tree is removed when
+the session ends and `.sandbox/` is in `.gitignore`, so nothing appears in the repository.
+
+Limits: the tree kill (`/T`) does not work in the tier; only the direct child dies, through
+the caller's fallback. A caller that names `C:\Windows\System32\taskkill.exe` by absolute
+path bypasses the shim. The shim is a compatibility aid inside the workspace grant, not a
+containment boundary.
+
+Upstream: opencode issue #73753 and fix PR #73814 make opencode stop depending on
+`taskkill`; the shim stays useful for every other `taskkill` caller and is inert for
+opencode once that release ships. Measurements, limits and the design are in
+`docs/plans/2026-12-24-mxc-taskkill-shim.md`.
 

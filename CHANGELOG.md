@@ -10,6 +10,13 @@ minor release may break the profile schema; the error message names the fix.
 
 ### Added
 
+- **mxc sessions put a `taskkill.cmd` shim first on PATH.** `taskkill` cannot work in
+  the mxc tier: it waits at a credential prompt on an open stdin pipe and fails at NUL.
+  The shim `<cwd>\.sandbox\<sid>\bin\taskkill.cmd` calls the real tool with stdin from
+  NUL, keeps its exit code and adds one `[saife]` line on stderr; the launcher puts the
+  directory first on the session PATH through the new `--prepend-path` flag, and the
+  session tree is removed at teardown. opencode's grep/glob cleanup now fails fast and
+  falls back to its own process kill instead of hanging.
 - **Profile `launch` section — one name, one command line.** A profile can now carry
   the per-launch options that were CLI-only plus the workload command:
   `command`, `plugins`, `plugin_config`, `allow_host_loopback`, `allow_lan`,

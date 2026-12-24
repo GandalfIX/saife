@@ -336,6 +336,7 @@
         MxcSessionInput {
             command,
             working_directory: Some(scratch.display().to_string()),
+            prepend_path: None,
             environment: Vec::new(),
             filesystem: MxcFilesystemInput {
                 readwrite_paths: vec![scratch.display().to_string()],
@@ -1830,6 +1831,7 @@
         MxcSessionInput {
             command,
             working_directory: Some(scratch.display().to_string()),
+            prepend_path: None,
             environment: Vec::new(),
             filesystem,
             network: MxcNetworkInput {

@@ -33,6 +33,11 @@
 //!   with no proxy — still writes the name, EMPTY, so a value inherited from
 //!   the container's profile environment cannot point the workload at a socket
 //!   nobody is listening on.
+//! * `--prepend-path <dir>` puts `<dir>` first on the workload's PATH (the
+//!   session's shim directory, `src/sandbox/shims.rs`). The wrapper reads the
+//!   PATH the container gave it at spawn time, so every other entry stays
+//!   exactly as the container block delivered it. Absolute paths only, because
+//!   the wrapper's own working directory is not the workload's.
 //! * `--env NAME=VALUE` (repeatable) sets or overrides one variable in the
 //!   environment the workload starts with. Reserve it for names the SDK
 //!   scrubs — every other variable belongs in `ContainerRequest::environment`.
@@ -170,6 +175,9 @@ pub struct LaunchPlan {
     /// The supervisor's proxy port for this session (`--proxy-port`), written to
     /// the workload as `SAIFE_PROXY_PORT`. `None` for a session with no proxy.
     pub proxy_port: Option<u16>,
+    /// Directory to put first on the workload's PATH (`--prepend-path`). `None`
+    /// leaves the container's PATH untouched.
+    pub prepend_path: Option<String>,
     /// The workload's command line, verbatim.
     pub command: String,
 }
@@ -201,6 +209,7 @@ fn unicode_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Vec<String>
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchPlan, String> {
     let mut env: Vec<(String, String)> = Vec::new();
     let mut proxy_port: Option<u16> = None;
+    let mut prepend_path: Option<String> = None;
     let mut iter = args.into_iter();
     loop {
         match iter.next() {
@@ -222,6 +231,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchPlan,
                 return Ok(LaunchPlan {
                     env,
                     proxy_port,
+                    prepend_path,
                     command,
                 });
             }
@@ -245,6 +255,26 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<LaunchPlan,
                         format!("`--proxy-port {value}` is not a port number (1..=65535)")
                     })?;
                 proxy_port = Some(port);
+            }
+            Some(flag) if flag == "--prepend-path" => {
+                if prepend_path.is_some() {
+                    return Err("`--prepend-path` was given more than once".to_string());
+                }
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "`--prepend-path` requires a directory".to_string())?;
+                // An empty or relative entry would put the workload's current
+                // directory (or nothing) on PATH ahead of System32, and the
+                // wrapper's own working directory is not the workload's.
+                if value.is_empty()
+                    || value.contains('\0')
+                    || !std::path::Path::new(&value).is_absolute()
+                {
+                    return Err(format!(
+                        "`--prepend-path {value}` is not an absolute directory path"
+                    ));
+                }
+                prepend_path = Some(value);
             }
             Some(flag) if flag == "--env" => {
                 let entry = iter
@@ -311,6 +341,18 @@ pub fn added_env(proxy_port: Option<u16>) -> Vec<(String, String)> {
             proxy_port.map(|port| port.to_string()).unwrap_or_default(),
         ),
     ]
+}
+
+/// One PATH value with `dir` first and the container's own PATH behind it.
+///
+/// The wrapper reads the PATH the container handed it, so the shim directory
+/// lands on the list the workload would otherwise have seen. A missing or
+/// empty PATH yields the directory alone rather than a leading separator.
+pub fn prepend_path_entry(current: Option<&str>, dir: &str) -> String {
+    match current.filter(|value| !value.is_empty()) {
+        Some(current) => format!("{dir};{current}"),
+        None => dir.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -409,8 +451,8 @@ fn main() {
         Err(message) => {
             eprintln!("saife-launch: {message}");
             eprintln!(
-                "saife-launch: usage: saife-launch.exe [--env NAME=VALUE]... -- \
-                 \"<workload command line>\""
+                "saife-launch: usage: saife-launch.exe [--proxy-port <port>] \
+                 [--prepend-path <dir>] [--env NAME=VALUE]... -- \"<workload command line>\""
             );
             std::process::exit(EXIT_USAGE);
         }
@@ -422,6 +464,13 @@ fn main() {
         // SAFETY: single-threaded here — this runs before any worker thread is
         // created, so no other thread can be reading the environment.
         unsafe { std::env::set_var(name, value) };
+    }
+    // After the --env entries: `--env PATH=...` is an ordinary variable, and
+    // the shim directory must still be the first entry of the final PATH.
+    if let Some(dir) = &plan.prepend_path {
+        let current = std::env::var("PATH").ok();
+        // SAFETY: as above — still the single-threaded setup phase.
+        unsafe { std::env::set_var("PATH", prepend_path_entry(current.as_deref(), dir)) };
     }
 
     // ADR-0004 guardrail 1 (amended 2026-10-22): report this launch's probe
@@ -757,6 +806,65 @@ mod tests {
         let plan = parse_args(args(&["--env", "A=1", "--", "run.exe"])).expect("valid");
         assert_eq!(plan.proxy_port, None);
         assert_eq!(plan.env.len(), 1);
+    }
+
+    #[test]
+    fn takes_the_shim_directory_from_its_own_flag() {
+        let plan = parse_args(args(&[
+            "--prepend-path",
+            r"C:\work\.sandbox\s1\bin",
+            "--",
+            "run.exe",
+        ]))
+        .expect("valid");
+        assert_eq!(
+            plan.prepend_path.as_deref(),
+            Some(r"C:\work\.sandbox\s1\bin")
+        );
+        let plan = parse_args(args(&["--", "run.exe"])).expect("valid");
+        assert_eq!(plan.prepend_path, None, "no flag leaves PATH untouched");
+    }
+
+    #[test]
+    fn rejects_a_malformed_or_duplicated_prepend_path() {
+        for argv in [
+            // The flag with no directory at all.
+            vec!["--prepend-path"],
+            // An empty value, a relative one, and the separator eaten as the
+            // value: none of them names a directory the workload can rely on.
+            vec!["--prepend-path", "", "--", "x.exe"],
+            vec!["--prepend-path", r"relative\bin", "--", "x.exe"],
+            vec!["--prepend-path", "--", "x.exe"],
+            // Two values: one of them would win silently.
+            vec![
+                "--prepend-path",
+                r"C:\a",
+                "--prepend-path",
+                r"C:\b",
+                "--",
+                "x.exe",
+            ],
+        ] {
+            let err = match parse_args(args(&argv)) {
+                Ok(plan) => panic!("a bad --prepend-path must be refused: {argv:?} -> {plan:?}"),
+                Err(err) => err,
+            };
+            assert!(err.contains("prepend-path"), "{argv:?}: got {err}");
+        }
+    }
+
+    #[test]
+    fn prepend_path_entry_puts_the_directory_first() {
+        assert_eq!(
+            prepend_path_entry(Some(r"C:\Windows"), r"C:\x"),
+            r"C:\x;C:\Windows"
+        );
+        assert_eq!(prepend_path_entry(None, r"C:\x"), r"C:\x");
+        assert_eq!(
+            prepend_path_entry(Some(""), r"C:\x"),
+            r"C:\x",
+            "an empty PATH must not produce a leading separator"
+        );
     }
 
     #[test]
