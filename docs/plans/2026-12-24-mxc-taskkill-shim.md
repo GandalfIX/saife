@@ -1,6 +1,7 @@
 # An mxc session shim for `taskkill` — fail fast instead of hanging
 
-**Status:** proposed. Based on measurement; nothing here is implemented.
+**Status:** implemented on `feat/mxc-taskkill-shim`; section 6 names the lines the
+first implementation changed.
 
 **Goal:** a workload inside an mxc session that calls `taskkill` gets an immediate
 failure instead of a hang, without the operator dropping a batch file into the
@@ -149,3 +150,25 @@ branch's manual workaround, unchanged and harmless.
   would cost nothing and make both backends identical inside the session; decide
   by whether the AppContainer backend is ever measured to hang on `taskkill`
   from an open pipe.
+
+## 6. What the first implementation changed
+
+- The shim is written after the session-start audit leaf and before the launch,
+  not before `request_for_session`. `prepend_path` is an argument to the wrapper
+  command, not a path in the policy, so the request does not need the directory
+  to exist; every pre-flight refusal has still returned before it.
+- A workspace that refuses the shim file keeps its session: the write failure is
+  a warning that names the path, because the shim is a compatibility aid and not
+  containment.
+- The `[saife]` stderr line is written, with the redirection first (`>&2 echo`):
+  a trailing `1>&2` leaves the space before it inside the message.
+- The FAQ entry is written directly on this branch; the entry on
+  `docs/opencode-taskkill-hang` is not reworded there and that branch stays
+  unmerged. There is no `AGENTS.md` sentence about per-session directories to
+  amend; the `docs/DEVELOPERS.md` paragraph and the `src/backend/mxc.rs`
+  docstring carry it instead.
+- Scenario S-100 in `tests/run-tests.ps1` pins the behaviour. It reads the
+  stderr across the two lines (`stderr | next line`), because the tool's
+  localized message and the `[saife]` line arrive as separate output lines.
+- The scenario count in `README.md` and `docs/DEVELOPERS.md` moves from 93
+  (stale) to 99, the number of scenario functions registered now.
