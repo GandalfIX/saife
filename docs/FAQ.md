@@ -694,3 +694,102 @@ What to know before you move options there:
 
 Details and the merge rules across `extends`: `docs/USER-GUIDE.md` §5.0a.
 
+## How do I isolate opencode sessions for different clients or projects?
+
+**Symptom.** Two `saife run --profile opencode` sessions share one SQLite
+session database. A session for client A can read client B's conversations,
+prompt history and cached tool output.
+
+**Cause.** `profiles/opencode.json` grants read-write access to
+`$HOME/.local/share/opencode` and `$HOME/.local/state/opencode`. The session
+database `opencode.db` lives in the first directory; `prompt-history.jsonl` and
+`service.json` live in the second. A new sandbox SID scopes the container, not
+those host paths. Both sessions open the same host database.
+
+**Fix.** Give each client scope its own profile and its own XDG roots. XDG means
+the base-directory variables that OpenCode reads. OpenCode appends `opencode` to
+each XDG value. Set the four variables to directories under one client root,
+grant those directories in `filesystem.allow`, and omit `extends`:
+
+```json
+{
+  "meta": { "name": "opencode-client-a", "version": "1.0.0", "schema_version": 1 },
+  "filesystem": {
+    "allow": [
+      "C:/Users/you/AppData/Local/saife-workspaces/client-a/data",
+      "C:/Users/you/AppData/Local/saife-workspaces/client-a/state",
+      "C:/Users/you/AppData/Local/saife-workspaces/client-a/config",
+      "C:/Users/you/AppData/Local/saife-workspaces/client-a/cache"
+    ],
+    "read_only": [
+      "$HOME/.local/bin",
+      "$LOCALAPPDATA/Microsoft/WinGet",
+      "$HOME/.gitconfig"
+    ]
+  },
+  "network": {
+    "block_net": false,
+    "profile": "developer",
+    "allow_domain": ["*.trustedtokens.eu"]
+  },
+  "env": {
+    "XDG_DATA_HOME": "C:\\Users\\you\\AppData\\Local\\saife-workspaces\\client-a\\data",
+    "XDG_STATE_HOME": "C:\\Users\\you\\AppData\\Local\\saife-workspaces\\client-a\\state",
+    "XDG_CONFIG_HOME": "C:\\Users\\you\\AppData\\Local\\saife-workspaces\\client-a\\config",
+    "XDG_CACHE_HOME": "C:\\Users\\you\\AppData\\Local\\saife-workspaces\\client-a\\cache",
+    "OPENCODE_PTY_BIN": "C:\\nonexistent\\opencode-pty.exe"
+  },
+  "ui": { "clipboard": "write" }
+}
+```
+
+Create the four directories before the first run; an allow entry cannot create
+the root it grants. Save the file as
+`%USERPROFILE%\.saife\profiles\opencode-client-a.json`. Copy your shared
+`~/.config/opencode` files into `...\client-a\config\opencode` if that client
+needs the same skills, agents or plugins. Then launch with loopback open:
+
+```powershell
+saife run --profile opencode-client-a --allow-host-loopback -- opencode
+```
+
+Loopback is needed by the opencode v2 local server; see the entry above. To
+check the effective database path inside a session, run
+`opencode debug paths db`.
+
+**What NOT to do.**
+
+- **Do not set the XDG variables while keeping the shared grants.** Environment
+  variables only tell OpenCode where to write. The filesystem grant is the
+  barrier. With the old grant present, the workload can still open
+  `C:\Users\you\.local\share\opencode\opencode.db` by path.
+- **Do not use `"extends": ["opencode"]` on an isolated profile.** `extends`
+  concatenates `filesystem.allow`, so the shared data and state directories stay
+  granted. Write the isolated profile as a standalone file (or extend a base
+  that does not grant them).
+- **Do not put the client root inside `~/.saife` or `%LOCALAPPDATA%\saife`.**
+  SAIFE always denies both trees to workloads (`saife credentials list`).
+- **Do not reuse one client root for two clients.** `auth.json`,
+  `account.json` and the database credential rows live inside the XDG data root.
+  A fresh root starts logged out; put that client's own credentials in it.
+
+**Verified on host** (opencode v2.2.5, SAIFE with `env` profile support; probe
+root `%LOCALAPPDATA%\Temp\saife-xdg-probe`, `--block-net`):
+
+| Command | Result |
+|---|---|
+| `opencode debug paths db` outside a session | `C:\Users\marku\.local\share\opencode\opencode.db` |
+| `opencode debug paths db` inside the isolated profile | `C:\Users\marku\AppData\Local\Temp\saife-xdg-probe\data\opencode\opencode.db` |
+| `opencode debug paths state` inside | `C:\Users\marku\AppData\Local\Temp\saife-xdg-probe\state\opencode` |
+| `opencode debug paths config` inside | `C:\Users\marku\AppData\Local\Temp\saife-xdg-probe\config\opencode` |
+| `if exist C:\Users\marku\.local\share\opencode\opencode.db` inside | `SHARED-HIDDEN` |
+
+The probe only checks path resolution and file access. It does not start an
+interactive opencode server; the loopback flag above comes from the earlier
+opencode entry.
+
+**Current limit.** Profile `env` values are literal, so `$SID` does not expand
+there. You can isolate per client scope by writing one profile per scope. A
+separate root for every single `saife run`, chosen automatically, needs `$SID`
+substitution in `env` and grants; that is not in this build.
+
