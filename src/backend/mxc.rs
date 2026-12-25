@@ -567,7 +567,9 @@ fn run_mxc_session(
     //      under `.sandbox/<sid>/bin` and the launcher puts that directory first
     //      on PATH. The directory is inside the workspace grant, so the request
     //      needs no extra path; the file is written after the last pre-flight
-    //      refusal and removed by the guard below.
+    //      refusal and removed by the guard below. A hard kill skips the guard
+    //      and leaves the shim file in `.sandbox/<sid>`; that tree is gitignored
+    //      and inert, and the journal reaper is AppContainer-only.
     let shim_dir = crate::sandbox::shims::session_bin_dir(cwd, sid);
     let input = net::mxc::MxcSessionInput {
         command: join_cmdline(cmd),

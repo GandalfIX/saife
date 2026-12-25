@@ -813,9 +813,11 @@ saying why). The call fails in milliseconds, and opencode falls back to its own
 the session ends and `.sandbox/` is in `.gitignore`, so nothing appears in the repository.
 
 Limits: the tree kill (`/T`) does not work in the tier; only the direct child dies, through
-the caller's fallback. A caller that names `C:\Windows\System32\taskkill.exe` by absolute
-path bypasses the shim. The shim is a compatibility aid inside the workspace grant, not a
-containment boundary.
+the caller's fallback. The shim is `taskkill.cmd`, so shell command resolution finds it
+(`cmd`, PowerShell). A caller that names `C:\Windows\System32\taskkill.exe` by absolute
+path, or starts `taskkill` without a shell (`CreateProcessW` ignores `.cmd`), bypasses the
+shim and can still block at the credential prompt. The shim is a compatibility aid inside
+the workspace grant, not a containment boundary.
 
 Upstream: opencode issue #73753 and fix PR #73814 make opencode stop depending on
 `taskkill`; the shim stays useful for every other `taskkill` caller and is inert for

@@ -1,7 +1,6 @@
 # An mxc session shim for `taskkill` — fail fast instead of hanging
 
-**Status:** implemented on `feat/mxc-taskkill-shim`; section 6 names the lines the
-first implementation changed.
+**Status:** implemented; section 6 names the lines the first implementation changed.
 
 **Goal:** a workload inside an mxc session that calls `taskkill` gets an immediate
 failure instead of a hang, without the operator dropping a batch file into the
@@ -113,9 +112,11 @@ branch's manual workaround, unchanged and harmless.
 
 ## 3. Risks and accepted limits
 
-- **Absolute-path callers bypass the shim.** A tool that runs
-  `C:\Windows\System32\taskkill.exe` directly is not intercepted. Saife cannot
-  reach that without hooking process creation; out of scope.
+- **Direct callers bypass the shim.** A tool that runs
+  `C:\Windows\System32\taskkill.exe` by absolute path, or spawns `taskkill`
+  without a shell, is not intercepted: `CreateProcessW` ignores `.cmd` and finds
+  the System32 binary. Saife cannot reach that without hooking process creation;
+  out of scope.
 - **The shim sits in a writable directory.** The workload can delete or replace
   its own copy. The shim is a convenience, not a boundary; the security posture
   is the same either way.
@@ -172,3 +173,6 @@ branch's manual workaround, unchanged and harmless.
   localized message and the `[saife]` line arrive as separate output lines.
 - The scenario count in `README.md` and `docs/DEVELOPERS.md` moves from 93
   (stale) to 99, the number of scenario functions registered now.
+- A self-review measured that a direct non-shell spawn still hangs, and asked to
+  name that limit and the hard-kill orphan in the user docs. `docs/FAQ.md`,
+  `docs/DEVELOPERS.md` and the `src/backend/mxc.rs` comment now say so.

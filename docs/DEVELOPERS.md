@@ -141,7 +141,9 @@ directory first on the session PATH (`--prepend-path`). The shim exists because 
 cannot run `taskkill` at all (a hang on an open stdin pipe, an immediate rc=1 at NUL); it
 delegates to the real tool with stdin from NUL and is removed with the session tree at
 teardown. It is the only per-session file an mxc run creates in the workspace: no
-AppContainer profile, no DACL, no journal.
+AppContainer profile, no DACL, no journal. A supervisor killed before teardown leaves that
+one shim file; the tree is gitignored and inert, and there is no mxc orphan reaper (the
+journal reaper is AppContainer-only).
 
 ### 3.3 AppContainer path
 
