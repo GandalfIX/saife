@@ -467,14 +467,23 @@ profile edit, no restart, no admin. Two concurrent sessions in the same
 (useful for setup-only invocations). `--sid <id>` reuses an existing
 session's install tree (its RuleSet + per-session dirs).
 
-### Setup check
+### Setup check and skill installation
 
 ```powershell
 saife setup --check-only
+saife setup --install-skills              # install built-in skills for opencode
+saife setup --install-skills opencode     # one harness only
+saife setup --install-skills --force      # replace existing skill folders
 ```
 
 Reports the Windows build number, AppContainer + Job Object availability,
 and the network proxy status. Exits non-zero if the host is unsupported.
+
+`--install-skills` is opt-in. It copies all built-in skills that are relevant
+to the selected harness (`saife-build`, `saife-caps`, `saife-maven`) into
+`%USERPROFILE%\.config\opencode\skills`. Existing skill folders are skipped
+and reported; `--force` replaces them. The skill files are embedded in
+`saife.exe`, so no source tree is needed on the target machine.
 
 ## Network filtering status
 

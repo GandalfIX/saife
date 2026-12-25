@@ -3,6 +3,7 @@ mod backend;
 mod caps;
 mod cli;
 mod harnesses;
+mod harness_skills;
 mod harness_sessions;
 mod harness_start;
 mod net;
@@ -106,10 +107,22 @@ fn main() {
             grant_drive_root,
             enable_loopback,
             require,
+            install_skills,
+            force,
+            harness,
         } => {
-            if let Err(e) = setup::check(check_only, grant_drive_root, enable_loopback, &require) {
+            if let Err(e) = setup::check(
+                check_only || install_skills,
+                grant_drive_root,
+                enable_loopback,
+                &require,
+            ) {
                 eprintln!("[saife] setup check failed: {e:#}");
                 std::process::exit(1);
+            }
+            if let Err(e) = harness_skills::run(install_skills, force, harness.as_deref()) {
+                eprintln!("[saife] skill installation refused: {e:#}");
+                std::process::exit(2);
             }
             0
         }

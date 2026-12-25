@@ -709,6 +709,17 @@ pub enum Cmd {
         /// Known ids: `opencode`, `claude`.
         #[arg(long, value_name = "ID")]
         require: Vec<String>,
+
+        /// Copy the built-in skills into the harness skills folder.
+        #[arg(long)]
+        install_skills: bool,
+
+        /// Replace existing skill folders when installing skills.
+        #[arg(long)]
+        force: bool,
+
+        /// Harness id for `--install-skills` (default: all harnesses with skills).
+        harness: Option<String>,
     },
 }
 
@@ -1010,6 +1021,39 @@ mod tests {
         };
         assert!(check_only);
         assert_eq!(require, vec!["opencode".to_string(), "claude".to_string()]);
+    }
+
+    #[test]
+    fn setup_install_skills_parses_harness_and_force() {
+        let cli = Cli::parse_from(["saife", "setup", "--install-skills", "opencode", "--force"]);
+        let Cmd::Setup {
+            install_skills,
+            force,
+            harness,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected Cmd::Setup");
+        };
+        assert!(install_skills);
+        assert!(force);
+        assert_eq!(harness.as_deref(), Some("opencode"));
+
+        let cli = Cli::parse_from(["saife", "setup"]);
+        let Cmd::Setup {
+            check_only,
+            install_skills,
+            force,
+            harness,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected Cmd::Setup");
+        };
+        assert!(!check_only);
+        assert!(!install_skills);
+        assert!(!force);
+        assert_eq!(harness, None);
     }
 
     #[test]

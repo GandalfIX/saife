@@ -665,6 +665,23 @@ does not read OpenCode's SQLite database or add a SQLite dependency. Resume
 appends `--session <id>` to `launch.command`. Session discovery and resume
 support OpenCode only.
 
+### 5.0c Installing built-in skills
+
+The binary embeds three OpenCode skills from `contrib/opencode-skill/`:
+`saife-build`, `saife-caps`, and `saife-maven`. Install all of them with:
+
+```powershell
+saife setup --install-skills              # all harnesses with built-in skills
+saife setup --install-skills opencode     # one harness
+saife setup --install-skills --force      # replace existing skill folders
+```
+
+The target for OpenCode is `%USERPROFILE%\.config\opencode\skills`. Without
+`--force`, an existing skill folder is skipped and reported. With `--force`,
+the whole skill folder is replaced by the embedded file set. Plain `saife
+setup` does not copy skills. The host compatibility check runs before any file
+is written.
+
 ### 5.1 Ready-made profiles
 
 `profiles/` in the repository ships working samples with the reasoning for every

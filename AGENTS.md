@@ -41,6 +41,12 @@ Session discovery and resume support OpenCode only and use `opencode session
 list --format json`, filtered to the current working directory. `saife run`
 keeps command replacement when a workload command is given.
 
+`saife setup --install-skills [harness]` is opt-in. It embeds the built-in
+skills from `contrib/opencode-skill/` in the binary and copies all skills for
+the selected harness into `%USERPROFILE%\.config\opencode\skills`. OpenCode is
+the only target now. Existing skill folders are skipped; `--force` replaces
+them.
+
 ## Backends, privileges and the default
 
 Two containment backends, selected with `--backend`:

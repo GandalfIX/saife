@@ -10,6 +10,13 @@ minor release may break the profile schema; the error message names the fix.
 
 ### Added
 
+- **`saife setup --install-skills [harness]` — opt-in skill installation.**
+  Embeds the three built-in skills from `contrib/opencode-skill/`
+  (`saife-build`, `saife-caps`, `saife-maven`) in the binary and copies all of
+  them into `%USERPROFILE%\.config\opencode\skills`. Existing skill folders are
+  skipped and reported; `--force` replaces them. Plain `saife setup` keeps its
+  check/report behaviour. The target map and skill list are per harness, so
+  Claude Code and other harnesses can be added later.
 - **Harness commands: `saife start`, `saife continue`, `saife resume`.**
   `saife start [harness]` resolves a curated harness id to its operator-installed
   profile in `%USERPROFILE%\.saife\profiles\`, requires `launch.command`, and
@@ -19,7 +26,7 @@ minor release may break the profile schema; the error message names the fix.
   named session), and `saife resume` shows a numbered picker. Session discovery
   uses the harness's own `session list --format json` and matches the directory
   exactly. A harness name never resolves to a workspace profile. Skills
-  provisioning and other harnesses stay out of this slice.
+  provisioning for other harnesses stays out of this slice.
 
 ## [0.9.0] - 2026-12-25
 
@@ -35,8 +42,7 @@ CLI or audit format break.
   NUL, keeps its exit code and adds one `[saife]` line on stderr; the launcher puts the
   directory first on the session PATH through the new `--prepend-path` flag, and the
   session tree is removed at teardown. opencode's grep/glob cleanup now fails fast and
-  falls back to its own process kill instead of hanging.
-- **Profile `launch` section — one name, one command line.** A profile can now carry
+  falls back to its own process kill instead of hanging.- **Profile `launch` section — one name, one command line.** A profile can now carry
   the per-launch options that were CLI-only plus the workload command:
   `command`, `plugins`, `plugin_config`, `allow_host_loopback`, `allow_lan`,
   `runner`, `no_capabilities`, `no_interactive`, `audit_strict`. `saife run --profile
