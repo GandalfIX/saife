@@ -309,6 +309,24 @@ capability is missing.
 
 ## Usage
 
+### Start and resume a harness
+
+```powershell
+saife start                       # launch opencode from its installed profile
+saife start opencode              # same, named
+saife start -- --prompt "hello"   # append words to launch.command
+saife continue                    # resume the newest opencode session here
+saife continue -s ses_...         # resume a named session
+saife resume                      # pick from recent sessions here
+```
+
+A harness id resolves only to a profile in
+`%USERPROFILE%\.saife\profiles\<name>.json` with a `launch` section. It never
+resolves to a workspace file. The `run` flags work on these commands and
+override the profile values; words after `--` append to `launch.command`.
+Session resume uses the harness's own session list and matches the current
+working directory exactly. OpenCode is the harness with resume support.
+
 ### Run a command in the sandbox
 
 ```powershell

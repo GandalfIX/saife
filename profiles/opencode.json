@@ -39,6 +39,9 @@
   "env": {
     "OPENCODE_PTY_BIN": "C:\\nonexistent\\opencode-pty.exe"
   },
+  "launch": {
+    "command": ["opencode", "--standalone"]
+  },
   "limits": {
     "workloadTimeoutSecs": 14400
   },

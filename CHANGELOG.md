@@ -8,6 +8,19 @@ minor release may break the profile schema; the error message names the fix.
 
 ## [Unreleased]
 
+### Added
+
+- **Harness commands: `saife start`, `saife continue`, `saife resume`.**
+  `saife start [harness]` resolves a curated harness id to its operator-installed
+  profile in `%USERPROFILE%\.saife\profiles\`, requires `launch.command`, and
+  launches it with the `run` flags layered on top; words after `--` append to
+  `launch.command`. Default harness: `opencode`. `saife continue` resumes the
+  newest OpenCode session for the current working directory (or `-s <id>` for a
+  named session), and `saife resume` shows a numbered picker. Session discovery
+  uses the harness's own `session list --format json` and matches the directory
+  exactly. A harness name never resolves to a workspace profile. Skills
+  provisioning and other harnesses stay out of this slice.
+
 ## [0.9.0] - 2026-12-25
 
 A profile `launch` section that shortens repeated commands, and an `mxc` session shim

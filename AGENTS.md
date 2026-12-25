@@ -31,6 +31,16 @@ how a run works on both backends, the audit model, test gates, recipes for addin
 a scenario/audit field/flag, and the invariants a change must keep. This file
 holds the rules; that one holds the map.
 
+## Harness commands
+
+`saife start [harness]`, `saife continue [harness] [-s <id>]` and `saife resume
+[harness]` resolve a curated harness id to `%USERPROFILE%\.saife\profiles\<name>.json`
+and require `launch.command`. A harness id never resolves to a workspace profile.
+`run` flags layer on top, and words after `--` append to `launch.command`.
+Session discovery and resume support OpenCode only and use `opencode session
+list --format json`, filtered to the current working directory. `saife run`
+keeps command replacement when a workload command is given.
+
 ## Backends, privileges and the default
 
 Two containment backends, selected with `--backend`:

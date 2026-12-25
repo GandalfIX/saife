@@ -630,6 +630,41 @@ session's audit root records `launch_profile: <name>` when the profile supplied
 any launch option — so a stored launch and a typed command line are
 distinguishable in the log.
 
+### 5.0b Harness commands: `start`, `continue`, `resume`
+
+Put `launch.command` in `%USERPROFILE%\.saife\profiles\<name>.json` and launch
+the harness with one short command:
+
+```powershell
+saife start                       # default harness: opencode
+saife start opencode              # named harness
+saife start -- --prompt "hello"   # append to launch.command
+```
+
+The harness id comes from the curated registry in `src/harnesses.rs`. It
+resolves to the matching profile name in the operator store, never to a path or
+a workspace profile. Missing profile, missing `launch.command`, unknown harness
+id, and `--profile` on a harness command all refuse before a session starts.
+
+Unlike `saife run`, words after `--` on `start`, `continue` and `resume` APPEND
+to `launch.command`. Every `run` flag is accepted and overrides the profile
+value. After `start` exits with code 0, SAIFE prints the `saife continue` and
+`saife resume` hint lines.
+
+For OpenCode sessions in the current working directory:
+
+```powershell
+saife continue                    # newest session for this workdir
+saife continue -s ses_...         # named session id
+saife resume                      # numbered picker (Enter cancels)
+```
+
+Session discovery calls `opencode session list --format json` on the host and
+matches the `directory` field to the current working directory exactly. SAIFE
+does not read OpenCode's SQLite database or add a SQLite dependency. Resume
+appends `--session <id>` to `launch.command`. Session discovery and resume
+support OpenCode only.
+
 ### 5.1 Ready-made profiles
 
 `profiles/` in the repository ships working samples with the reasoning for every

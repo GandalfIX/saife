@@ -3,6 +3,8 @@ mod backend;
 mod caps;
 mod cli;
 mod harnesses;
+mod harness_sessions;
+mod harness_start;
 mod net;
 // Plugins/sidecars are a capability of the mxc backend; without the feature the
 // module is compiled but unreachable. Scoped to the feature state rather than a
@@ -65,56 +67,29 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 fn main() {
     let cli = Cli::parse();
     let rc = match cli.cmd {
-        Cmd::Run {
-            profile,
-            allow_cwd,
-            allow,
-            read_only,
-            expose_credential,
-            block_net,
-            allow_domain,
-            deny_domain,
-            no_prompt,
-            no_interactive,
-            clipboard,
-            network_profile,
-            audit_strict,
-            backend,
-            print_sid,
-            sid,
-            plugin,
-            plugin_dir,
-            plugin_config,
-            runner,
-            allow_host_loopback,
-            allow_lan,
-            no_capabilities,
+        Cmd::Run { opts, cmd } => run_cmd_from_opts(opts, cmd),
+        Cmd::Start { harness, opts, cmd } => harness_start::run(
+            harness.as_deref(),
+            opts,
             cmd,
-        } => run_cmd(
-            backend,
-            profile,
-            allow_cwd,
-            allow,
-            read_only,
-            expose_credential,
-            block_net,
-            allow_domain,
-            deny_domain,
-            no_prompt,
-            no_interactive,
-            clipboard,
-            network_profile,
-            audit_strict,
-            print_sid,
-            sid,
-            plugin,
-            plugin_dir,
-            plugin_config,
-            runner,
-            allow_host_loopback,
-            allow_lan,
-            no_capabilities,
+            harness_start::ResumeMode::Fresh,
+        ),
+        Cmd::Continue {
+            harness,
+            session,
+            opts,
             cmd,
+        } => harness_start::run(
+            harness.as_deref(),
+            opts,
+            cmd,
+            harness_start::ResumeMode::MostRecent(session),
+        ),
+        Cmd::Resume { harness, opts, cmd } => harness_start::run(
+            harness.as_deref(),
+            opts,
+            cmd,
+            harness_start::ResumeMode::Pick,
         ),
         Cmd::Ps { all, json } => ps_cmd(all, json),
         Cmd::Audit { action } => audit_cmd(action),
@@ -1073,6 +1048,35 @@ fn credential_policy_facts() -> anyhow::Result<audit::session_start::PolicyFacts
 
 fn appcontainer_session_facts() -> audit::session_start::SessionStartFacts {
     audit::session_start::SessionStartFacts::appcontainer_dacl(setup::is_elevated())
+}
+
+fn run_cmd_from_opts(opts: cli::RunOptions, cmd: Vec<String>) -> i32 {
+    run_cmd(
+        opts.backend,
+        opts.profile,
+        opts.allow_cwd,
+        opts.allow,
+        opts.read_only,
+        opts.expose_credential,
+        opts.block_net,
+        opts.allow_domain,
+        opts.deny_domain,
+        opts.no_prompt,
+        opts.no_interactive,
+        opts.clipboard,
+        opts.network_profile,
+        opts.audit_strict,
+        opts.print_sid,
+        opts.sid,
+        opts.plugin,
+        opts.plugin_dir,
+        opts.plugin_config,
+        opts.runner,
+        opts.allow_host_loopback,
+        opts.allow_lan,
+        opts.no_capabilities,
+        cmd,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
