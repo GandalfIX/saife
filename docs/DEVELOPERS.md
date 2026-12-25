@@ -51,7 +51,7 @@ The tool is bin-only: there is no library target, so every test run is
 | `src/harnesses.rs` | curated agent harnesses: install locations, launch-readiness verdicts, the `--require` gate |
 | `src/setup.rs`, `security_groups.rs`, `signing.rs` | setup checks + elevation probe, group expansion, Ed25519 signing |
 | `src/bin/saife-launch.rs` | wrapper launcher: env, probe, child spawn, exit code |
-| `tests/run-tests.ps1` | the integration suite (93 scenarios), `-Backend` switch |
+| `tests/run-tests.ps1` | the integration suite (99 scenarios), `-Backend` switch |
 | `tests/vm/` | disposable-VM lane (stages the repo, runs the suite in a guest) |
 | `tests/Clear-HostTestArtifacts.ps1` | host cleanup gate (`HOST-CLEAN` / `HOST-DIRTY`) |
 | `maintenance/` | one-off host repairs that no build, test or release runs: stale AppContainer ACEs after a crash, stale Windows Firewall rules per test binary |
@@ -134,6 +134,16 @@ measured to be PARTIAL (children statable, the root's own `lstat` still
 refused) as well as an over-grant. The measured matrix (four arms) is in
 ADR-0004's 2026-10-22 P3.4 amendment and in the live leg
 `an_ancestor_of_a_writable_grant_cannot_be_statted_but_a_readonly_ancestor_works`.
+
+**Session shims.** After the tier check and before the launch, the mxc path writes
+`.sandbox/<sid>/bin/taskkill.cmd` (`src/sandbox/shims.rs`), and the launcher puts that
+directory first on the session PATH (`--prepend-path`). The shim exists because the tier
+cannot run `taskkill` at all (a hang on an open stdin pipe, an immediate rc=1 at NUL); it
+delegates to the real tool with stdin from NUL and is removed with the session tree at
+teardown. It is the only per-session file an mxc run creates in the workspace: no
+AppContainer profile, no DACL, no journal. A supervisor killed before teardown leaves that
+one shim file; the tree is gitignored and inert, and there is no mxc orphan reaper (the
+journal reaper is AppContainer-only).
 
 ### 3.3 AppContainer path
 

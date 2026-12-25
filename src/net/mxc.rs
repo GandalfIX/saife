@@ -343,6 +343,12 @@ fn proxy_url(port: u16, token: Option<&str>) -> Result<String, RequestError> {
 /// it to `CreateProcessW` verbatim, so it keeps exactly the meaning it would
 /// have had as the container command itself.
 ///
+/// `--prepend-path` is the session's shim directory
+/// (`crate::sandbox::shims::session_bin_dir`): the wrapper puts it first on the
+/// session PATH so a workload's `taskkill` resolves to the fail-fast shim. It
+/// is omitted for a session with no shim directory, which leaves PATH as the
+/// container's environment block built it.
+///
 /// `--proxy-port` (P2.4) is the supervisor's bound port, which the wrapper writes
 /// to the child as `SAIFE_PROXY_PORT` — the D-0.3 discovery variable the
 /// AppContainer path has always injected (`src/sandbox/appcontainer.rs:1007`).
@@ -351,13 +357,22 @@ fn proxy_url(port: u16, token: Option<&str>) -> Result<String, RequestError> {
 /// `input.network.proxy_port` that becomes the request's `networkProxy`, so the
 /// variable and the proxy URL cannot disagree; `None` (proxy-less session) omits
 /// the flag and the wrapper writes the name empty.
-pub fn launcher_command(launcher: &Path, real_command: &str, proxy_port: Option<u16>) -> String {
+pub fn launcher_command(
+    launcher: &Path,
+    real_command: &str,
+    proxy_port: Option<u16>,
+    prepend_path: Option<&str>,
+) -> String {
     let port_flag = match proxy_port {
         Some(port) => format!(" --proxy-port {port}"),
         None => String::new(),
     };
+    let prepend_flag = match prepend_path {
+        Some(dir) => format!(" --prepend-path {}", quote_windows_arg(dir)),
+        None => String::new(),
+    };
     format!(
-        "{}{port_flag} -- {}",
+        "{}{port_flag}{prepend_flag} -- {}",
         quote_windows_arg(&launcher.to_string_lossy()),
         quote_windows_arg(real_command)
     )
@@ -493,6 +508,10 @@ pub struct MxcSessionInput {
     pub command: String,
     /// Initial working directory; `None` leaves the backend default.
     pub working_directory: Option<String>,
+    /// Directory the wrapper puts first on the session PATH — the session's
+    /// shim directory (`crate::sandbox::shims::session_bin_dir`). `None` leaves
+    /// PATH as the container's environment block built it.
+    pub prepend_path: Option<String>,
     /// Environment entries the caller wants propagated. Host proxy variables
     /// are removed by [`build_request`] — see [`BLOCKED_ENV_KEYS`].
     pub environment: Vec<(String, String)>,
@@ -538,6 +557,7 @@ impl fmt::Debug for MxcSessionInput {
         f.debug_struct("MxcSessionInput")
             .field("command", &self.command)
             .field("working_directory", &self.working_directory)
+            .field("prepend_path", &self.prepend_path)
             .field("environment", &self.environment)
             .field("filesystem", &self.filesystem)
             .field("network", &self.network)
@@ -2299,7 +2319,12 @@ pub fn build_request(
     };
 
     // The command is the wrapper launcher, not the workload (D1).
-    let command = launcher_command(&launcher, &input.command, input.network.proxy_port);
+    let command = launcher_command(
+        &launcher,
+        &input.command,
+        input.network.proxy_port,
+        input.prepend_path.as_deref(),
+    );
     let request = contract::OneShotRequest {
         schema: Default::default(),
         comment: Default::default(),

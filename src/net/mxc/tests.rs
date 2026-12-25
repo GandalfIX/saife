@@ -22,6 +22,7 @@
         MxcSessionInput {
             command: "cmd /c echo hi".to_string(),
             working_directory: Some(r"C:\work".to_string()),
+            prepend_path: None,
             environment: vec![
                 ("PATH".to_string(), r"C:\Windows".to_string()),
                 ("TEMP".to_string(), r"C:\Temp".to_string()),
@@ -89,7 +90,7 @@
 
     #[test]
     fn launcher_command_puts_the_real_command_line_behind_the_wrapper() {
-        let command = launcher_command(Path::new(TEST_LAUNCHER), "cmd /c echo hi", None);
+        let command = launcher_command(Path::new(TEST_LAUNCHER), "cmd /c echo hi", None, None);
         assert_eq!(
             command,
             format!(r#"{TEST_LAUNCHER} -- "cmd /c echo hi""#),
@@ -106,11 +107,11 @@
     #[test]
     fn launcher_command_publishes_the_proxy_port_only_when_there_is_one() {
         assert_eq!(
-            launcher_command(Path::new(TEST_LAUNCHER), "cmd /c echo hi", Some(49_152)),
+            launcher_command(Path::new(TEST_LAUNCHER), "cmd /c echo hi", Some(49_152), None),
             format!(r#"{TEST_LAUNCHER} --proxy-port 49152 -- "cmd /c echo hi""#),
         );
         assert_eq!(
-            launcher_command(Path::new(TEST_LAUNCHER), "cmd /c echo hi", None),
+            launcher_command(Path::new(TEST_LAUNCHER), "cmd /c echo hi", None, None),
             format!(r#"{TEST_LAUNCHER} -- "cmd /c echo hi""#),
             "no flag means the wrapper writes SAIFE_PROXY_PORT empty"
         );
@@ -130,6 +131,7 @@
             Path::new(r"C:\Program Files\sb\saife-launch.exe"),
             "x.exe",
             None,
+            None,
         );
         assert_eq!(command, r#""C:\Program Files\sb\saife-launch.exe" -- x.exe"#);
     }
@@ -137,10 +139,43 @@
     #[test]
     fn launcher_command_survives_a_command_line_that_contains_quotes() {
         let real = r#"powershell.exe -Command "Start-Sleep -Seconds 1""#;
-        let command = launcher_command(Path::new(TEST_LAUNCHER), real, None);
+        let command = launcher_command(Path::new(TEST_LAUNCHER), real, None, None);
         assert_eq!(
             command,
             format!(r#"{TEST_LAUNCHER} -- "powershell.exe -Command \"Start-Sleep -Seconds 1\"""#)
+        );
+    }
+
+    /// The launcher puts the session's shim directory first on PATH; a directory
+    /// with a space has to travel quoted or the wrapper reads half of it.
+    #[test]
+    fn launcher_command_prepends_the_shim_directory_when_a_session_has_one() {
+        let command = launcher_command(
+            Path::new(TEST_LAUNCHER),
+            "cmd /c echo hi",
+            Some(49_152),
+            Some(r"C:\work a\.sandbox\s1\bin"),
+        );
+        assert_eq!(
+            command,
+            format!(
+                r#"{TEST_LAUNCHER} --proxy-port 49152 --prepend-path "C:\work a\.sandbox\s1\bin" -- "cmd /c echo hi""#
+            )
+        );
+    }
+
+    /// The request the supervisor builds and the one it probes carry the shim
+    /// directory: `request_for_session` and the launch share `build_request`.
+    #[test]
+    fn a_session_input_with_a_shim_directory_reaches_the_launcher_command() {
+        let mut i = input();
+        i.prepend_path = Some(r"C:\work\.sandbox\s1\bin".to_string());
+        let req = build(&i);
+        assert!(
+            req.script_code
+                .contains(r#"--prepend-path C:\work\.sandbox\s1\bin --"#),
+            "the launcher must be told which directory to prepend: {}",
+            req.script_code
         );
     }
 
@@ -239,7 +274,7 @@
         let req = build(&input());
         assert_eq!(
             req.script_code,
-            launcher_command(Path::new(TEST_LAUNCHER), "cmd /c echo hi", Some(54_321))
+            launcher_command(Path::new(TEST_LAUNCHER), "cmd /c echo hi", Some(54_321), None)
         );
         assert_ne!(req.script_code, "cmd /c echo hi");
         assert!(req.script_code.starts_with(TEST_LAUNCHER));

@@ -1069,6 +1069,7 @@ An agent-facing skill and a one-command shim live in
 | PowerShell prints `InitializeDefaultDrives ... provider "FileSystem"` | PS 5.1 startup noise in the container's filesystem view | ignore |
 | `no command: pass the workload after -- ... or set launch.command` | no CLI command and no profile `launch.command` (exit 2) | pass `-- <command>`, or add `launch.command` to the profile |
 | `launch section in <path> is refused ... only inside ...profiles` | a profile with a `launch` section sits outside `%USERPROFILE%\.saife\profiles\` | copy the file into the store, or pass the options on the command line |
+| A tool fails at once with rc=1 and `[saife] taskkill cannot kill processes in this sandbox` | the `mxc` tier cannot run `taskkill` (it would wait at a password prompt); the session shim fails it fast | expected on `mxc`: the caller's own kill (`child.kill()`, PowerShell `Stop-Process`) works |
 | `--allow-host-loopback needs a network session` (exit 2) | `launch.allow_host_loopback: true` with `network.block_net: true` / `profile: "none"` | drop one; a blocked session has no listener to open loopback on |
 
 ---

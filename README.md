@@ -517,7 +517,7 @@ host, and the refusal reason says which happened
 # Rust unit tests (domain matcher, profiles, token, audit, profile merge):
 cargo test --release
 
-# Integration suite (93 scenarios; add -Backend mxc for the default backend):
+# Integration suite (99 scenarios; add -Backend mxc for the default backend):
 pwsh -ExecutionPolicy Bypass -File tests\run-tests.ps1
 ```
 

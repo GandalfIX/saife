@@ -156,10 +156,11 @@ pub(crate) fn clipboard_unsupported(policy: cli::ClipboardPolicy) -> Option<&'st
 ///   confirms that root's tier; it never writes it.
 ///
 /// What it deliberately does NOT do: create an AppContainer profile, grant host
-/// DACLs, open a DACL journal, register a loopback exemption or create the
-/// per-session install dirs. MXC needs none of them — that is the migration's
+/// DACLs, open a DACL journal, register a loopback exemption or build the
+/// AppContainer install tree. MXC needs none of them — that is the migration's
 /// whole point (no elevation) — and doing them would mutate host state for a
-/// session that never uses it.
+/// session that never uses it. The one per-session file it writes in the
+/// workspace is the `taskkill.cmd` shim (`src/sandbox/shims.rs`).
 // P3.4 added the stdio decision as an argument, which takes this past clippy's
 // default arity. Bundling the session facts into a struct would be a larger
 // refactor of a function whose whole point is to be readable top to bottom,
@@ -560,16 +561,28 @@ fn run_mxc_session(
     //     tier from and a leaf that says `tier: null` for a session that
     //     dispatched to `base-container` is the omission guardrail 2 exists to
     //     prevent.
+    // (6b) The session's shim directory. The mxc tier denies `taskkill` every
+    //      real operation: the tool hangs on an open stdin pipe and fails fast
+    //      only at NUL, so every session carries a fail-fast `taskkill.cmd`
+    //      under `.sandbox/<sid>/bin` and the launcher puts that directory first
+    //      on PATH. The directory is inside the workspace grant, so the request
+    //      needs no extra path; the file is written after the last pre-flight
+    //      refusal and removed by the guard below. A hard kill skips the guard
+    //      and leaves the shim file in `.sandbox/<sid>`; that tree is gitignored
+    //      and inert, and the journal reaper is AppContainer-only.
+    let shim_dir = crate::sandbox::shims::session_bin_dir(cwd, sid);
     let input = net::mxc::MxcSessionInput {
         command: join_cmdline(cmd),
         working_directory: Some(cwd.display().to_string()),
+        prepend_path: Some(shim_dir.display().to_string()),
         // Profile environment first, the session marker last. The managed names
         // (`PATH`, `PYTHONPATH`, the proxy variables, the marker) are the
         // session's own wiring and are not overridable from a profile; the SDK
         // layers what is left over the user's default block. The rest of the
-        // AppContainer block is AppContainer-specific: its shims point into
-        // `.sandbox/<sid>` (which MXC does not use) and the proxy variables come
-        // from the SDK's `runtimeConfig.networkProxy`.
+        // AppContainer block is AppContainer-specific: its PYTHONPATH shim
+        // points into `.sandbox/<sid>/pyshim` (an mxc session writes only the
+        // `taskkill.cmd` shim, delivered by `--prepend-path`), and the proxy
+        // variables come from the SDK's `runtimeConfig.networkProxy`.
         environment: env
             .iter()
             .filter(|(key, _)| !profile::is_managed_env_key(key))
@@ -652,6 +665,20 @@ fn run_mxc_session(
     session_start
         .with_tier(claimed.clone())
         .complete(endpoint)?;
+
+    // The shim exists only from here: every pre-flight refusal above has already
+    // returned, so a refused session leaves no file in the workspace. The guard
+    // removes the per-session tree on every return below — a normal exit, a
+    // refused launch or an error.
+    let _shim_tree = crate::sandbox::shims::SessionSandboxGuard::new(cwd, sid);
+    if let Err(e) = crate::sandbox::shims::write_mxc_session_shims(cwd, sid) {
+        // A compatibility aid, not containment: a workspace that refuses the
+        // file keeps its session, and the warning names the path.
+        eprintln!(
+            "[saife] mxc: warning: taskkill shim not written to {}: {e}",
+            shim_dir.display()
+        );
+    }
 
     // (8) The launch. `launch_session` derives the guardrail leg from the port and
     //     builds its backend with `TierExpectation::Exactly(REQUIRED_TIER)`.

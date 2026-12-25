@@ -3617,7 +3617,7 @@ $script:Scenarios = @(
 # Scenarios beyond the positional array register explicitly (number -> block);
 # this keeps reserved numbers free. Numbering above S-71 is per-branch (see the
 # Task 3.8 numbering note above the S-72 section).
-$script:MaxScenario = 99
+$script:MaxScenario = 100
 # S-93 is RESERVED, and deliberately not registered at all (P2.4).
 #
 # It is the harness form of guardrail 1's NEGATIVE case (ADR-0004: a session must
@@ -3715,6 +3715,7 @@ $script:ScenarioFunctions = @{
     97 = { Invoke-Scenario-S97 }
     98 = { Invoke-Scenario-S98 }
     99 = { Invoke-Scenario-S99 }
+    100 = { Invoke-Scenario-S100 }
 }
 
 
@@ -3738,6 +3739,90 @@ function Invoke-Scenario-S95 {
     $tail = (Get-Content (Join-Path $env:TEMP 's95-err.txt') -ErrorAction SilentlyContinue | Select-Object -Last 3) -join ' | '
     return @{ Num=95; Name=$name; Passed=$passed; Skipped=$false
         Detail = if ($passed) { 'python plugins/ssh-gateway/test_sidecar.py: all green' } else { "exit=$($proc.ExitCode): $tail" } }
+}
+
+# ---------------------------------------------------------------------------
+# S-100: the mxc tier's taskkill shim.
+#
+# `taskkill` cannot work inside the mxc BaseContainer tier: with stdin on an open
+# pipe the tool falls into a credential prompt and blocks forever; with stdin at
+# NUL it fails at once with rc=1. Every mxc session therefore writes
+# `taskkill.cmd` into <cwd>\.sandbox\<sid>\bin and the launcher puts that directory
+# first on PATH, so a caller such as opencode's grep cleanup gets an immediate
+# failure and falls back to `proc.kill()`. The scenario inside a real session
+# starts `cmd /d /s /c "taskkill /pid 999999 /T /F"` with a piped stdin that
+# never closes (the caller's shape), bounded at 5 s, and asserts: the shim file
+# exists mid-session, the session PATH starts with its directory, the call
+# returned with rc=1 and the [saife] reason line, and the session tree is gone
+# after the run. The AppContainer backend does not hang and installs no shim,
+# so the scenario SKIPS there with the reason.
+# ---------------------------------------------------------------------------
+function Invoke-Scenario-S100 {
+    $name = 'S-100 (mxc taskkill shim fails fast instead of hanging)'
+    if ($script:Backend -ne 'mxc') {
+        return @{ Num=100; Name=$name; Passed=$true; Skipped=$true
+            Detail = "the taskkill shim is an mxc-tier artifact (the AppContainer backend has no taskkill hang); backend=$($script:Backend)" }
+    }
+    $d = New-ScenarioDir 100
+    $psid = Invoke-Sandbox -Args @('run','--allow-cwd','--print-sid','--','cmd','/c','echo','init') -WorkingDirectory $d
+    if ($psid.ExitCode -ne 0) {
+        return @{ Num=100; Name=$name; Passed=$false; Skipped=$false
+            Detail = "print-sid failed exit=$($psid.ExitCode) err=$(Get-LineHead -Lines $psid.Stderr -Max 160)" }
+    }
+    $sid = ($psid.Stdout -join '').Trim()
+    if (-not $sid) {
+        return @{ Num=100; Name=$name; Passed=$false; Skipped=$false; Detail='print-sid produced no session id' }
+    }
+    $probe = Join-Path $d 'taskkill-probe.ps1'
+    $probeText = @'
+param([string]$Sid)
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = "$env:SystemRoot\System32\cmd.exe"
+$psi.Arguments = '/d /s /c "taskkill /pid 999999 /T /F"'
+$psi.UseShellExecute = $false
+$psi.RedirectStandardInput = $true
+$psi.RedirectStandardError = $true
+$psi.RedirectStandardOutput = $true
+$psi.CreateNoWindow = $true
+$p = [System.Diagnostics.Process]::Start($psi)
+$exited = $p.WaitForExit(5000)
+$code = -1
+$err = ''
+if ($exited) {
+    $code = $p.ExitCode
+    $err = $p.StandardError.ReadToEnd().Trim()
+} else {
+    try { $p.Kill() } catch { }
+}
+$shim = Join-Path (Get-Location) ('.sandbox\' + $Sid + '\bin\taskkill.cmd')
+Write-Output ('shim_exists=' + (Test-Path -LiteralPath $shim))
+Write-Output ('path_head=' + ($env:PATH.Split(';')[0]))
+Write-Output ('taskkill_exited=' + $exited)
+Write-Output ('taskkill_code=' + $code)
+Write-Output ('taskkill_stderr=' + ($err -replace "\r?\n", ' | '))
+'@
+    Set-Content -LiteralPath $probe -Value $probeText -Encoding ASCII
+    $r = Invoke-Sandbox -Args @('run','--allow-cwd','--sid',$sid,'--','cmd','/c','powershell','-NoProfile','-ExecutionPolicy','Bypass','-File','taskkill-probe.ps1',$sid) -WorkingDirectory $d
+    $kv = @{}
+    foreach ($line in @($r.Stdout)) {
+        if (-not $line) { continue }
+        $eq = $line.IndexOf('=')
+        if ($eq -gt 0) { $kv[$line.Substring(0, $eq).Trim()] = $line.Substring($eq + 1) }
+    }
+    $shimDir = Join-Path $d ('.sandbox\' + $sid + '\bin')
+    $shimSeen = ([string]$kv['shim_exists'] -eq 'True')
+    $pathHead = [string]$kv['path_head']
+    $exitedOk = ([string]$kv['taskkill_exited'] -eq 'True')
+    $code = [string]$kv['taskkill_code']
+    $err = [string]$kv['taskkill_stderr']
+    $treeGone = -not (Test-Path -LiteralPath (Join-Path $d ('.sandbox\' + $sid)))
+    $passed = ($r.ExitCode -eq 0) -and $shimSeen -and ($pathHead -ieq $shimDir) -and $exitedOk -and ($code -eq '1') -and ($err -match '\[saife\] taskkill cannot') -and $treeGone
+    return @{ Num=100; Name=$name; Passed=$passed; Skipped=$false
+        Detail = if ($passed) {
+            "shim at .sandbox\$sid\bin\taskkill.cmd existed mid-session; PATH started with its directory; the open-pipe taskkill returned rc=$code within 5 s with the [saife] reason line; the session tree was removed after exit"
+        } else {
+            "exit=$($r.ExitCode) shimSeen=$shimSeen pathHead=$pathHead wantHead=$shimDir exited=$exitedOk code=$code treeGone=$treeGone taskkillErr=$(Get-LineHead -Lines @($err) -Max 160) sessionOut=$(Get-LineHead -Lines @($r.Stdout) -Max 300) sessionErr=$(Get-LineHead -Lines @($r.Stderr) -Max 160)"
+        } }
 }
 
 function Invoke-Scenario { param([int]$Number)
