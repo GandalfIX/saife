@@ -8,6 +8,12 @@ minor release may break the profile schema; the error message names the fix.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-25
+
+A profile `launch` section that shortens repeated commands, and an `mxc` session shim
+that stops OpenCode's `grep`/`glob` cleanup from hanging on Windows. No profile schema,
+CLI or audit format break.
+
 ### Added
 
 - **mxc sessions put a `taskkill.cmd` shim first on PATH.** `taskkill` cannot work in
@@ -40,6 +46,36 @@ minor release may break the profile schema; the error message names the fix.
   `$SID`**, which are refused: the value names a file the sidecar reads host-side,
   `$CWD` is the workload-writable workspace (a checkout could replace its own
   plugin policy) and `$SID` is never substituted there.
+
+- **FAQ recipe: isolate OpenCode session data per client scope.** Per-client profiles
+  with their own XDG roots keep two `saife run --profile opencode` sessions from sharing
+  one SQLite session database, prompt history and cached tool output.
+
+### Behaviour changes
+
+- **mxc sessions that call `taskkill` now fail fast instead of hanging.** The session
+  shim `<cwd>\.sandbox\<sid>\bin\taskkill.cmd` puts stdin at NUL, keeps the tool's exit
+  code and adds one `[saife]` line on stderr. `taskkill` could not terminate any process
+  in the tier before this release (it waited at a credential prompt on an open stdin
+  pipe), so no working call is lost. The `/T` tree kill still does not work, and a caller
+  that resolves `taskkill.exe` without a shell bypasses the shim.
+- **An empty command line with no `launch.command` is now a usage error (exit 2)** instead
+  of a silent exit 0.
+- **A profile that opens loopback beside `network.block_net: true` is now refused** by name,
+  on the merged profile values rather than on CLI flags alone.
+- **A profile `launch` section outside `%USERPROFILE%\.saife\profiles\` is refused** before
+  anything spawns; cloning a repository cannot gain host-side plugin code or wider reach
+  from running `saife run` in it.
+
+### Notes
+
+- The arm64 archive is cross-built on x64 and has not been run on ARM hardware. If it
+  misbehaves on an ARM64 machine, the x64 archive under emulation is the fallback while
+  the native path is being fixed.
+- `taskkill` remains unavailable as a process killer in the `mxc` tier; callers rely on
+  their own `TerminateProcess` fallback. The AppContainer backend has no taskkill hang.
+- The build runner stays opt-in and never builds with network; loopback stays closed
+  unless `--allow-host-loopback` is set.
 
 ## [0.8.0] - 2026-12-23
 
