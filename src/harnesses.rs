@@ -138,6 +138,25 @@ pub const HARNESSES: &[Harness] = &[
     },
 ];
 
+/// The harness used when the operator gives no name.
+pub const DEFAULT_HARNESS: &str = "opencode";
+
+/// Look up a curated harness by its id. Harness commands use this to map a
+/// short name to a profile in the operator store, so a workspace path can never
+/// enter the alias table.
+pub fn find(id: &str) -> Option<&'static Harness> {
+    HARNESSES.iter().find(|harness| harness.id == id)
+}
+
+/// The first native executable candidate that exists on this host.
+///
+/// Host-side session listing needs the real executable, not the path the
+/// profile grants: the listing runs outside the sandbox and only reads harness
+/// session metadata.
+pub fn first_existing_exe(harness: &Harness, host: &dyn HostProbe) -> Option<PathBuf> {
+    first_file(harness.exe_candidates, host)
+}
+
 /// The verdict `setup` reports. A boolean would hide the two failure modes this
 /// check exists to distinguish: a shim that cannot be a PE workload, and an
 /// executable the profile cannot see.

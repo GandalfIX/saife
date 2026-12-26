@@ -374,205 +374,266 @@ pub struct Cli {
 // variant is a subcommand handle. The size difference is the CLI's shape, not a
 // data layout anyone reads; boxing `Run` would only move the flags behind a heap
 // allocation at parse time.
+/// The flags shared by `run` and the harness commands (`start`, `continue`,
+/// `resume`). Flattened into each subcommand so clap exposes one flag set,
+/// one help text, and one parsing path.
+#[derive(clap::Args)]
+pub struct CommonRunFlags {
+    /// Grant read+write+execute on the current working directory.
+    #[arg(long)]
+    pub allow_cwd: bool,
+
+    /// Grant access on an additional path (repeatable).
+    /// Format: <path>[:<mode>] where mode is read|write|readwrite|execute.
+    #[arg(long, value_name = "PATH[:MODE]")]
+    pub allow: Vec<String>,
+
+    /// Grant read-only access on a path (repeatable).
+    #[arg(long, value_name = "PATH")]
+    pub read_only: Vec<String>,
+
+    /// Block all outbound network (no proxy, no network capability SIDs, all connect() kernel-denied).
+    #[arg(long)]
+    pub block_net: bool,
+
+    /// Allow a domain (repeatable). Requires network capability (privateNetworkClientServer SID).
+    #[arg(long, value_name = "DOMAIN")]
+    pub allow_domain: Vec<String>,
+
+    /// Deny a domain (repeatable). Checked before the allow-list; deny
+    /// always wins. Complements the profile `network.denyDomain` field.
+    #[arg(long, value_name = "DOMAIN")]
+    pub deny_domain: Vec<String>,
+
+    /// Disable the interactive network prompt entirely. Unlisted hosts are
+    /// denied (or allowed, per `onUnavailable`). Distinct from
+    /// `onUnavailable=deny`, which only governs the prompt-unavailable case.
+    #[arg(long)]
+    pub no_prompt: bool,
+
+    /// Force captured output instead of handing the child this console.
+    /// By default a session whose stdin and stdout are both terminals runs
+    /// the workload with inherited stdio (so a TUI works); this flag is for
+    /// scripts that read the session's output. No effect on the
+    /// `appcontainer` backend, which has no passthrough mode.
+    #[arg(long)]
+    pub no_interactive: bool,
+
+    /// Let the workload use the host clipboard: `none` (default), `read`,
+    /// `write` or `all`.
+    ///
+    /// `write` is what an interactive tool needs for its own copy action (a
+    /// TUI such as opencode v2, an editor): the workload may replace the
+    /// clipboard but cannot read it. `read` is the riskier half - the
+    /// workload can take whatever you last copied, including a password or
+    /// token - and it is not implied by `write`; `all` is both. Overrides the
+    /// profile's `ui.clipboard`.
+    ///
+    /// Enforced by the `mxc` backend as job-object UI limits. The
+    /// `appcontainer` backend has no UI-limit plumbing yet, so there the
+    /// value is recorded on the audit leaf but not enforced. `read` and
+    /// `all` are refused by the `mxc` backend at session start: the
+    /// container's token cannot open clipboard data, so the grant would do
+    /// nothing (the refusal names the measurement and the remedy).
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub clipboard: Option<ClipboardPolicy>,
+
+    /// Network profile name: none | minimal | developer.
+    #[arg(long, value_name = "NAME")]
+    pub network_profile: Option<String>,
+
+    /// Expose one always-denied credential to this session (repeatable).
+    /// The builtin denies are classified: `secret` entries (`.ssh`, `.aws`,
+    /// `.azure`, `.gnupg`, the tool's own control plane) can NEVER be
+    /// exposed, and `tool-credential` entries (gradle, maven, cargo, git,
+    /// docker, kube, gh, pypi, nuget) can, by label. An exposure is loud:
+    /// it is named on stderr and written to the audit log. The default
+    /// stays deny - this is for the case where the tool cannot run
+    /// otherwise and you accept that the workload can read that file.
+    #[arg(long, value_name = "LABEL")]
+    pub expose_credential: Vec<String>,
+
+    /// Strict audit mode: abort the run if the audit log can't be opened or
+    /// the session-start event can't be written. CONNECT audit events remain
+    /// best-effort (a mid-stream write failure does not kill active connections).
+    #[arg(long)]
+    pub audit_strict: bool,
+
+    /// Containment backend. When omitted the default is `mxc` in a build
+    /// with `--features mxc-backend` (P3.2) and `appcontainer` otherwise -
+    /// see [`default_backend`]. `mxc` runs unelevated and needs one session
+    /// per supervisor process; `appcontainer` remains the escape hatch for
+    /// workloads whose client stack cannot use a proxy (WinINet, PowerShell
+    /// 5.1: they reach the proxy and cannot authenticate, which guardrail 1
+    /// refuses by name).
+    #[arg(long, value_enum)]
+    pub backend: Option<Backend>,
+
+    /// Print only the session id and exit 0 without spawning.
+    #[arg(long, hide = true)]
+    pub print_sid: bool,
+
+    /// Enable the build runner for this session: the workload may then ask the
+    /// supervisor to build its project in a container, through the facade host
+    /// `build.sandbox.invalid` (`POST /build`, `GET /build?id=…&follow=1`).
+    ///
+    /// Opt-in on purpose. It costs a long-lived container and a second mount in
+    /// the session, and a workload that never builds should not pay either. Needs
+    /// the proxy (the facade is how the request travels), so `--block-net` refuses
+    /// it; with the runner on, `--backend mxc` must be in use.
+    #[arg(long)]
+    pub runner: bool,
+
+    /// Open loopback for this session: the workload's own server AND its
+    /// client can then meet on 127.0.0.1 (opencode v2, dev servers, test
+    /// databases).
+    ///
+    /// The risk this accepts, stated plainly: loopback is open UNSCOPED - the
+    /// substrate has no per-port grant, so the workload can reach every
+    /// loopback service on the host (databases, Ollama, a dev server), and
+    /// loopback traffic crosses no decision point. The audit leaf records
+    /// `loopback: open-unscoped` for exactly this reason.
+    ///
+    /// What does NOT change: internet egress still passes the supervisor's
+    /// proxy and its allow-list (the proxy env is injected by the supervisor
+    /// instead of the substrate), direct egress stays kernel-denied, and the
+    /// host still cannot reach a listener inside the session. Measured
+    /// 2026-11-06, ADR-0007. Gradle builds should still prefer
+    /// `--runner` (ADR-0006): a pinned toolchain, a warm cache, and a
+    /// declared-operations facade instead of an open loopback.
+    #[arg(long)]
+    pub allow_host_loopback: bool,
+
+    /// Allow private/LAN destinations (RFC 1918, CGNAT 100.64/10, ULA
+    /// fc00::/7) on the direct-dial path for this session.
+    ///
+    /// ESCAPE HATCH for the M9 deny (security review 2026-11-09), default
+    /// off. The proxy denies an allow-listed name whose RESOLVED address
+    /// lands in those ranges, so a wildcard allow entry cannot bridge the
+    /// workload onto the LAN. Set this only when a component genuinely
+    /// needs LAN reach (a `host.docker.internal` bridge, or a dev server
+    /// your machine reaches over the LAN); loopback and link-local are
+    /// refused even with this flag set.
+    #[arg(long)]
+    pub allow_lan: bool,
+
+    /// Do not publish the capability oracle (`caps.sandbox.invalid`) for
+    /// this session.
+    ///
+    /// The oracle answers what the policy allows, for a tool inside the
+    /// session that wants to plan instead of failing. It is read-only and
+    /// carries no capability, but it is a surface the workload can query,
+    /// and an operator who wants none at all turns it off here. The count
+    /// of surfaces shrinks; nothing else changes.
+    #[arg(long)]
+    pub no_capabilities: bool,
+
+    /// Reuse an existing session id (re-derive its profile + ACLs).
+    #[arg(long, value_name = "SID", hide = true)]
+    pub sid: Option<String>,
+
+    /// Load a plugin sidecar for this session (repeatable). Plugins are looked
+    /// up as `<root>/<name>/plugin.json`, searching each `--plugin-dir` in the
+    /// order given and then `%USERPROFILE%\.saife\plugins`; the first hit
+    /// for a name wins. A plugin that cannot be loaded, spawned or made
+    /// healthy refuses the session (exit 5).
+    #[arg(long, value_name = "NAME")]
+    pub plugin: Vec<String>,
+
+    /// An extra plugin root, consulted BEFORE the global one (repeatable). The
+    /// path directly holds `<name>/plugin.json`. A name found here shadows the
+    /// global copy; it is never merged with it. Nothing inside the workspace
+    /// is discovered implicitly: a cloned repository must never gain host-side
+    /// code execution from the act of running `saife run` in it, so
+    /// repo-local plugins are usable only when the operator names the directory
+    /// here.
+    #[arg(long, value_name = "PATH")]
+    pub plugin_dir: Vec<String>,
+
+    /// Override one `config` entry of one plugin for THIS session
+    /// (repeatable). Format: `<plugin>.<key>=<value>`, and only a key the
+    /// manifest already declares may be set - the manifest is the
+    /// allow-list, so the flag can never introduce configuration that
+    /// shipped. The usual use is one plugin directory serving several
+    /// policies:
+    ///
+    ///   --plugin gh-gateway --plugin-config gh-gateway.policy_file=C:\\me\\gh-acme.json
+    ///
+    /// Refusals are named and happen before any sidecar spawns:
+    /// `plugin_config_invalid`, `plugin_config_unknown_plugin`,
+    /// `plugin_config_key_undeclared`, `plugin_config_duplicate`. The
+    /// override is written to the session's audit log.
+    #[arg(long, value_name = "PLUGIN.KEY=VALUE")]
+    pub plugin_config: Vec<String>,
+}
+
+/// The flags shared by `run` and the harness commands. Harness commands use
+/// [`CommonRunFlags`] directly so `--profile` is not offered on them: they
+/// select their profile from the curated registry instead.
+#[derive(clap::Args)]
+pub struct RunOptions {
+    #[command(flatten)]
+    pub common: CommonRunFlags,
+
+    /// Profile name (resolves to %USERPROFILE%\.saife\profiles\<name>.json)
+    /// or a path to a profile JSON file.
+    #[arg(long, value_name = "NAME|PATH")]
+    pub profile: Option<String>,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum Cmd {
     /// Run a command in the sandbox.
     Run {
-        /// Profile name (resolves to %USERPROFILE%\.saife\profiles\<name>.json)
-        /// or a path to a profile JSON file.
-        #[arg(long, value_name = "NAME|PATH")]
-        profile: Option<String>,
-
-        /// Grant read+write+execute on the current working directory.
-        #[arg(long)]
-        allow_cwd: bool,
-
-        /// Grant access on an additional path (repeatable).
-        /// Format: <path>[:<mode>] where mode is read|write|readwrite|execute.
-        #[arg(long, value_name = "PATH[:MODE]")]
-        allow: Vec<String>,
-
-        /// Grant read-only access on a path (repeatable).
-        #[arg(long, value_name = "PATH")]
-        read_only: Vec<String>,
-
-        /// Block all outbound network (no proxy, no network capability SIDs, all connect() kernel-denied).
-        #[arg(long)]
-        block_net: bool,
-
-        /// Allow a domain (repeatable). Requires network capability (privateNetworkClientServer SID).
-        #[arg(long, value_name = "DOMAIN")]
-        allow_domain: Vec<String>,
-
-        /// Deny a domain (repeatable). Checked before the allow-list; deny
-        /// always wins. Complements the profile `network.denyDomain` field.
-        #[arg(long, value_name = "DOMAIN")]
-        deny_domain: Vec<String>,
-
-        /// Disable the interactive network prompt entirely. Unlisted hosts are
-        /// denied (or allowed, per `onUnavailable`). Distinct from
-        /// `onUnavailable=deny`, which only governs the prompt-unavailable case.
-        #[arg(long)]
-        no_prompt: bool,
-
-        /// Force captured output instead of handing the child this console.
-        /// By default a session whose stdin and stdout are both terminals runs
-        /// the workload with inherited stdio (so a TUI works); this flag is for
-        /// scripts that read the session's output. No effect on the
-        /// `appcontainer` backend, which has no passthrough mode.
-        #[arg(long)]
-        no_interactive: bool,
-
-        /// Let the workload use the host clipboard: `none` (default), `read`,
-        /// `write` or `all`.
-        ///
-        /// `write` is what an interactive tool needs for its own copy action (a
-        /// TUI such as opencode v2, an editor): the workload may replace the
-        /// clipboard but cannot read it. `read` is the riskier half - the
-        /// workload can take whatever you last copied, including a password or
-        /// token - and it is not implied by `write`; `all` is both. Overrides the
-        /// profile's `ui.clipboard`.
-        ///
-        /// Enforced by the `mxc` backend as job-object UI limits. The
-        /// `appcontainer` backend has no UI-limit plumbing yet, so there the
-        /// value is recorded on the audit leaf but not enforced. `read` and
-        /// `all` are refused by the `mxc` backend at session start: the
-        /// container's token cannot open clipboard data, so the grant would do
-        /// nothing (the refusal names the measurement and the remedy).
-        #[arg(long, value_enum, value_name = "MODE")]
-        clipboard: Option<ClipboardPolicy>,
-
-        /// Network profile name: none | minimal | developer.
-        #[arg(long, value_name = "NAME")]
-        network_profile: Option<String>,
-
-        /// Expose one always-denied credential to this session (repeatable).
-        /// The builtin denies are classified: `secret` entries (`.ssh`, `.aws`,
-        /// `.azure`, `.gnupg`, the tool's own control plane) can NEVER be
-        /// exposed, and `tool-credential` entries (gradle, maven, cargo, git,
-        /// docker, kube, gh, pypi, nuget) can, by label. An exposure is loud:
-        /// it is named on stderr and written to the audit log. The default
-        /// stays deny - this is for the case where the tool cannot run
-        /// otherwise and you accept that the workload can read that file.
-        #[arg(long, value_name = "LABEL")]
-        expose_credential: Vec<String>,
-
-        /// Strict audit mode: abort the run if the audit log can't be opened or
-        /// the session-start event can't be written. CONNECT audit events remain
-        /// best-effort (a mid-stream write failure does not kill active connections).
-        #[arg(long)]
-        audit_strict: bool,
-
-        /// Containment backend. When omitted the default is `mxc` in a build
-        /// with `--features mxc-backend` (P3.2) and `appcontainer` otherwise -
-        /// see [`default_backend`]. `mxc` runs unelevated and needs one session
-        /// per supervisor process; `appcontainer` remains the escape hatch for
-        /// workloads whose client stack cannot use a proxy (WinINet, PowerShell
-        /// 5.1: they reach the proxy and cannot authenticate, which guardrail 1
-        /// refuses by name).
-        #[arg(long, value_enum)]
-        backend: Option<Backend>,
-
-        /// Print only the session id and exit 0 without spawning.
-        #[arg(long, hide = true)]
-        print_sid: bool,
-
-        /// Enable the build runner for this session: the workload may then ask the
-        /// supervisor to build its project in a container, through the facade host
-        /// `build.sandbox.invalid` (`POST /build`, `GET /build?id=…&follow=1`).
-        ///
-        /// Opt-in on purpose. It costs a long-lived container and a second mount in
-        /// the session, and a workload that never builds should not pay either. Needs
-        /// the proxy (the facade is how the request travels), so `--block-net` refuses
-        /// it; with the runner on, `--backend mxc` must be in use.
-        #[arg(long)]
-        runner: bool,
-
-        /// Open loopback for this session: the workload's own server AND its
-        /// client can then meet on 127.0.0.1 (opencode v2, dev servers, test
-        /// databases).
-        ///
-        /// The risk this accepts, stated plainly: loopback is open UNSCOPED - the
-        /// substrate has no per-port grant, so the workload can reach every
-        /// loopback service on the host (databases, Ollama, a dev server), and
-        /// loopback traffic crosses no decision point. The audit leaf records
-        /// `loopback: open-unscoped` for exactly this reason.
-        ///
-        /// What does NOT change: internet egress still passes the supervisor's
-        /// proxy and its allow-list (the proxy env is injected by the supervisor
-        /// instead of the substrate), direct egress stays kernel-denied, and the
-        /// host still cannot reach a listener inside the session. Measured
-        /// 2026-11-06, ADR-0007. Gradle builds should still prefer
-        /// `--runner` (ADR-0006): a pinned toolchain, a warm cache, and a
-        /// declared-operations facade instead of an open loopback.
-        #[arg(long)]
-        allow_host_loopback: bool,
-
-        /// Allow private/LAN destinations (RFC 1918, CGNAT 100.64/10, ULA
-        /// fc00::/7) on the direct-dial path for this session.
-        ///
-        /// ESCAPE HATCH for the M9 deny (security review 2026-11-09), default
-        /// off. The proxy denies an allow-listed name whose RESOLVED address
-        /// lands in those ranges, so a wildcard allow entry cannot bridge the
-        /// workload onto the LAN. Set this only when a component genuinely
-        /// needs LAN reach (a `host.docker.internal` bridge, or a dev server
-        /// your machine reaches over the LAN); loopback and link-local are
-        /// refused even with this flag set.
-        #[arg(long)]
-        allow_lan: bool,
-
-        /// Do not publish the capability oracle (`caps.sandbox.invalid`) for
-        /// this session.
-        ///
-        /// The oracle answers what the policy allows, for a tool inside the
-        /// session that wants to plan instead of failing. It is read-only and
-        /// carries no capability, but it is a surface the workload can query,
-        /// and an operator who wants none at all turns it off here. The count
-        /// of surfaces shrinks; nothing else changes.
-        #[arg(long)]
-        no_capabilities: bool,
-
-        /// Reuse an existing session id (re-derive its profile + ACLs).
-        #[arg(long, value_name = "SID", hide = true)]
-        sid: Option<String>,
-
-        /// Load a plugin sidecar for this session (repeatable). Plugins are looked
-        /// up as `<root>/<name>/plugin.json`, searching each `--plugin-dir` in the
-        /// order given and then `%USERPROFILE%\.saife\plugins`; the first hit
-        /// for a name wins. A plugin that cannot be loaded, spawned or made
-        /// healthy refuses the session (exit 5).
-        #[arg(long, value_name = "NAME")]
-        plugin: Vec<String>,
-
-        /// An extra plugin root, consulted BEFORE the global one (repeatable). The
-        /// path directly holds `<name>/plugin.json`. A name found here shadows the
-        /// global copy; it is never merged with it. Nothing inside the workspace
-        /// is discovered implicitly: a cloned repository must never gain host-side
-        /// code execution from the act of running `saife run` in it, so
-        /// repo-local plugins are usable only when the operator names the directory
-        /// here.
-        #[arg(long, value_name = "PATH")]
-        plugin_dir: Vec<String>,
-
-        /// Override one `config` entry of one plugin for THIS session
-        /// (repeatable). Format: `<plugin>.<key>=<value>`, and only a key the
-        /// manifest already declares may be set - the manifest is the
-        /// allow-list, so the flag can never introduce configuration that
-        /// shipped. The usual use is one plugin directory serving several
-        /// policies:
-        ///
-        ///   --plugin gh-gateway --plugin-config gh-gateway.policy_file=C:\\me\\gh-acme.json
-        ///
-        /// Refusals are named and happen before any sidecar spawns:
-        /// `plugin_config_invalid`, `plugin_config_unknown_plugin`,
-        /// `plugin_config_key_undeclared`, `plugin_config_duplicate`. The
-        /// override is written to the session's audit log.
-        #[arg(long, value_name = "PLUGIN.KEY=VALUE")]
-        plugin_config: Vec<String>,
+        #[command(flatten)]
+        opts: RunOptions,
 
         /// The command + args, after `--`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Start a harness in the sandbox using its installed profile.
+    Start {
+        /// Harness id from the curated registry (default: opencode).
+        harness: Option<String>,
+
+        #[command(flatten)]
+        opts: CommonRunFlags,
+
+        /// Extra words appended to the profile's `launch.command`, after `--`.
+        #[arg(last = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Resume the last harness session in this working directory.
+    Continue {
+        /// Harness id from the curated registry (default: opencode).
+        harness: Option<String>,
+
+        /// Session id to resume instead of the newest one.
+        #[arg(short = 's', long = "session", value_name = "ID")]
+        session: Option<String>,
+
+        #[command(flatten)]
+        opts: CommonRunFlags,
+
+        /// Extra words appended to the profile's `launch.command`, after `--`.
+        #[arg(last = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Pick a recent harness session in this working directory and resume it.
+    Resume {
+        /// Harness id from the curated registry (default: opencode).
+        harness: Option<String>,
+
+        #[command(flatten)]
+        opts: CommonRunFlags,
+
+        /// Extra words appended to the profile's `launch.command`, after `--`.
+        #[arg(last = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
 
@@ -657,6 +718,17 @@ pub enum Cmd {
         /// Known ids: `opencode`, `claude`.
         #[arg(long, value_name = "ID")]
         require: Vec<String>,
+
+        /// Copy the built-in skills into the harness skills folder.
+        #[arg(long)]
+        install_skills: bool,
+
+        /// Replace existing skill folders when installing skills.
+        #[arg(long)]
+        force: bool,
+
+        /// Harness id for `--install-skills` (default: all harnesses with skills).
+        harness: Option<String>,
     },
 }
 
@@ -826,18 +898,12 @@ mod tests {
             "--",
             "cmd",
         ]);
-        let Cmd::Run {
-            plugin,
-            plugin_dir,
-            cmd,
-            ..
-        } = cli.cmd
-        else {
+        let Cmd::Run { opts, cmd } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        assert_eq!(plugin, vec!["tngtech".to_string(), "jira".to_string()]);
+        assert_eq!(opts.common.plugin, vec!["tngtech".to_string(), "jira".to_string()]);
         assert_eq!(
-            plugin_dir,
+            opts.common.plugin_dir,
             vec![r"C:\repo\.saife\plugins".to_string(), "rel".to_string()],
             "the order the operator gave is the discovery order"
         );
@@ -860,11 +926,11 @@ mod tests {
             "--",
             "cmd",
         ]);
-        let Cmd::Run { plugin_config, .. } = cli.cmd else {
+        let Cmd::Run { opts, .. } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
         assert_eq!(
-            plugin_config,
+            opts.common.plugin_config,
             vec![
                 "gh-gateway.policy_file=C:\\me\\.saife\\acme=1.json",
                 "gh-gateway.concurrent=2",
@@ -878,16 +944,19 @@ mod tests {
     #[test]
     fn the_build_runner_is_off_unless_it_is_asked_for() {
         let cli = Cli::parse_from(["saife", "run", "--", "cmd"]);
-        let Cmd::Run { runner, .. } = cli.cmd else {
+        let Cmd::Run { opts, .. } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        assert!(!runner, "a session must not grow a build runner by default");
+        assert!(
+            !opts.common.runner,
+            "a session must not grow a build runner by default"
+        );
 
         let cli = Cli::parse_from(["saife", "run", "--runner", "--", "cmd"]);
-        let Cmd::Run { runner, cmd, .. } = cli.cmd else {
+        let Cmd::Run { opts, cmd } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        assert!(runner, "--runner enables it");
+        assert!(opts.common.runner, "--runner enables it");
         assert_eq!(
             cmd,
             vec!["cmd".to_string()],
@@ -901,19 +970,19 @@ mod tests {
     #[test]
     fn the_clipboard_flag_is_optional_and_strict() {
         let cli = Cli::parse_from(["saife", "run", "--", "cmd"]);
-        let Cmd::Run { clipboard, .. } = cli.cmd else {
+        let Cmd::Run { opts, .. } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
         assert_eq!(
-            clipboard, None,
+            opts.common.clipboard, None,
             "absent means the profile decides, which defaults to none"
         );
 
         let cli = Cli::parse_from(["saife", "run", "--clipboard", "write", "--", "cmd"]);
-        let Cmd::Run { clipboard, cmd, .. } = cli.cmd else {
+        let Cmd::Run { opts, cmd } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        assert_eq!(clipboard, Some(ClipboardPolicy::Write));
+        assert_eq!(opts.common.clipboard, Some(ClipboardPolicy::Write));
         assert_eq!(
             cmd,
             vec!["cmd".to_string()],
@@ -926,10 +995,10 @@ mod tests {
             ("all", ClipboardPolicy::All),
         ] {
             let cli = Cli::parse_from(["saife", "run", "--clipboard", spelling, "--", "cmd"]);
-            let Cmd::Run { clipboard, .. } = cli.cmd else {
+            let Cmd::Run { opts, .. } = cli.cmd else {
                 panic!("expected Cmd::Run");
             };
-            assert_eq!(clipboard, Some(expected));
+            assert_eq!(opts.common.clipboard, Some(expected));
         }
 
         assert!(
@@ -961,6 +1030,39 @@ mod tests {
         };
         assert!(check_only);
         assert_eq!(require, vec!["opencode".to_string(), "claude".to_string()]);
+    }
+
+    #[test]
+    fn setup_install_skills_parses_harness_and_force() {
+        let cli = Cli::parse_from(["saife", "setup", "--install-skills", "opencode", "--force"]);
+        let Cmd::Setup {
+            install_skills,
+            force,
+            harness,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected Cmd::Setup");
+        };
+        assert!(install_skills);
+        assert!(force);
+        assert_eq!(harness.as_deref(), Some("opencode"));
+
+        let cli = Cli::parse_from(["saife", "setup"]);
+        let Cmd::Setup {
+            check_only,
+            install_skills,
+            force,
+            harness,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected Cmd::Setup");
+        };
+        assert!(!check_only);
+        assert!(!install_skills);
+        assert!(!force);
+        assert_eq!(harness, None);
     }
 
     #[test]
@@ -1073,10 +1175,10 @@ mod tests {
         argv.extend_from_slice(args);
         argv.extend(["--", "cmd", "/c", "exit", "0"]);
         let cli = Cli::parse_from(argv);
-        let Cmd::Run { backend, .. } = cli.cmd else {
+        let Cmd::Run { opts, .. } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        backend
+        opts.common.backend
     }
 
     /// P3.2: the default is `mxc` in a feature build and `appcontainer`
@@ -1435,6 +1537,84 @@ mod tests {
             assert!(HOST_LOOPBACK_WARNING.contains(needle), "missing {needle}");
         }
     }
+
+    #[test]
+    fn start_parses_optional_harness_flags_and_trailing_words() {
+        let cli = Cli::parse_from(["saife", "start"]);
+        let Cmd::Start { harness, opts, cmd } = cli.cmd else {
+            panic!("expected Cmd::Start");
+        };
+        assert_eq!(harness, None);
+        assert!(cmd.is_empty());
+        assert!(!opts.allow_host_loopback);
+
+        assert!(
+            Cli::try_parse_from(["saife", "start", "--profile", "opencode"]).is_err(),
+            "harness commands select their profile from the registry"
+        );
+
+        let cli = Cli::parse_from([
+            "saife",
+            "start",
+            "opencode",
+            "--allow-cwd",
+            "--block-net",
+            "--",
+            "--prompt",
+            "hello",
+        ]);
+        let Cmd::Start { harness, opts, cmd } = cli.cmd else {
+            panic!("expected Cmd::Start");
+        };
+        assert_eq!(harness.as_deref(), Some("opencode"));
+        assert!(opts.allow_cwd);
+        assert!(opts.block_net);
+        assert_eq!(cmd, vec!["--prompt", "hello"]);
+    }
+
+    #[test]
+    fn continue_parses_session_short_flag_and_trailing_words() {
+        let cli = Cli::parse_from([
+            "saife", "continue", "-s", "ses_123", "--", "--prompt", "hello",
+        ]);
+        let Cmd::Continue {
+            harness,
+            session,
+            opts,
+            cmd,
+        } = cli.cmd
+        else {
+            panic!("expected Cmd::Continue");
+        };
+        assert_eq!(harness, None);
+        assert_eq!(session.as_deref(), Some("ses_123"));
+        assert!(!opts.allow_cwd);
+        assert_eq!(cmd, vec!["--prompt", "hello"]);
+
+        let cli = Cli::parse_from(["saife", "continue", "opencode"]);
+        let Cmd::Continue {
+            harness, session, ..
+        } = cli.cmd
+        else {
+            panic!("expected Cmd::Continue");
+        };
+        assert_eq!(harness.as_deref(), Some("opencode"));
+        assert_eq!(session, None);
+    }
+
+    #[test]
+    fn resume_parses_harness_and_run_flags() {
+        let cli = Cli::parse_from(["saife", "resume", "opencode", "--allow-cwd"]);
+        let Cmd::Resume {
+            harness, opts, cmd, ..
+        } = cli.cmd
+        else {
+            panic!("expected Cmd::Resume");
+        };
+        assert_eq!(harness.as_deref(), Some("opencode"));
+        assert!(opts.allow_cwd);
+        assert!(cmd.is_empty());
+    }
 }
 
     /// M9: the escape hatch is opt-in. `--allow-lan` parses and defaults off,
@@ -1442,19 +1622,19 @@ mod tests {
     #[test]
     fn allow_lan_defaults_off_and_parses_when_asked_for() {
         let cli = Cli::parse_from(["saife", "run", "--", "cmd"]);
-        let Cmd::Run { allow_lan, .. } = cli.cmd else {
+        let Cmd::Run { opts, .. } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
         assert!(
-            !allow_lan,
+            !opts.common.allow_lan,
             "the private/LAN deny must be ON unless the operator asks"
         );
 
         let cli = Cli::parse_from(["saife", "run", "--allow-lan", "--", "cmd"]);
-        let Cmd::Run { allow_lan, cmd, .. } = cli.cmd else {
+        let Cmd::Run { opts, cmd } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        assert!(allow_lan, "--allow-lan enables the escape hatch");
+        assert!(opts.common.allow_lan, "--allow-lan enables the escape hatch");
         assert_eq!(
             cmd,
             vec!["cmd".to_string()],

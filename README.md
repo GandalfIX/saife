@@ -309,6 +309,24 @@ capability is missing.
 
 ## Usage
 
+### Start and resume a harness
+
+```powershell
+saife start                       # launch opencode from its installed profile
+saife start opencode              # same, named
+saife start -- --prompt "hello"   # append words to launch.command
+saife continue                    # resume the newest opencode session here
+saife continue -s ses_...         # resume a named session
+saife resume                      # pick from recent sessions here
+```
+
+A harness id resolves only to a profile in
+`%USERPROFILE%\.saife\profiles\<name>.json` with a `launch` section. It never
+resolves to a workspace file. The `run` flags work on these commands and
+override the profile values; words after `--` append to `launch.command`.
+Session resume uses the harness's own session list and matches the current
+working directory exactly. OpenCode is the harness with resume support.
+
 ### Run a command in the sandbox
 
 ```powershell
@@ -449,14 +467,23 @@ profile edit, no restart, no admin. Two concurrent sessions in the same
 (useful for setup-only invocations). `--sid <id>` reuses an existing
 session's install tree (its RuleSet + per-session dirs).
 
-### Setup check
+### Setup check and skill installation
 
 ```powershell
 saife setup --check-only
+saife setup --install-skills              # install built-in skills for opencode
+saife setup --install-skills opencode     # one harness only
+saife setup --install-skills --force      # replace existing skill folders
 ```
 
 Reports the Windows build number, AppContainer + Job Object availability,
 and the network proxy status. Exits non-zero if the host is unsupported.
+
+`--install-skills` is opt-in. It copies all built-in skills that are relevant
+to the selected harness (`saife-build`, `saife-caps`, `saife-maven`) into
+`%USERPROFILE%\.config\opencode\skills`. Existing skill folders are skipped
+and reported; `--force` replaces them. The skill files are embedded in
+`saife.exe`, so no source tree is needed on the target machine.
 
 ## Network filtering status
 

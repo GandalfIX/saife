@@ -6,7 +6,8 @@ Copy the one you need to `%USERPROFILE%\.saife\profiles\` and run
 Shipped here: `node.json`, `jvm.json` and `opencode.json` (the three a release bundle
 copies) plus `gradle-runner.json`, which is documented ahead of the runner, and
 `blender-opencode.json`, a sample of the `launch` section (opencode with the mcp
-plugin). There is
+plugin). `opencode.json` carries `launch.command: ["opencode", "--standalone"]`,
+so `saife start` launches it once copied into the store. There is
 **no** `claude-code.json`: Claude Code's filesystem needs have not been measured on this
 host, so `saife setup` reports that harness as "this build ships none; author it" and
 `--require claude` fails until one exists. `opencode.json` is the starting point — it
@@ -258,7 +259,8 @@ must not point at the workspace, and `$SID` has no value at load time).
 `opencode` has its own section in `docs/USER-GUIDE.md` (interactive tools); its
 profile additionally grants the three AppData state directories, the WinGet tree
 read-only (so the executable is found), and its model-catalogue and provider
-hosts.
+hosts. Its `launch` section carries `command: ["opencode", "--standalone"]`, so
+`saife start` launches it from the operator store without a workload command.
 
 The profile carries one `env` entry:
 
