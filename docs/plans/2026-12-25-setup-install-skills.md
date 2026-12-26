@@ -30,7 +30,8 @@ saife setup --install-skills --force      # replace existing skill folders
   `saife.exe` needs no source tree.
 - Target: `%USERPROFILE%\.config\opencode\skills\<skill-name>`.
 - All destination names and relative file paths are compile-time constants.
-  No operator input becomes a destination path.
+  No operator input becomes a destination path. `--force` refuses a target that
+  is a junction, symlink, or plain file instead of removing it.
 
 ## Order and safety
 

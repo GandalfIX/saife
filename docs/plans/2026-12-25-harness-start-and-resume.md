@@ -51,6 +51,10 @@ working directory exactly (using `paths::path_key`), then sorts newest first by
 `updated`. Resume passes `--session <id>` to the workload command, appended to
 `launch.command`.
 
+The host-side listing has a 15-second timeout and kills a hung harness child.
+Harness commands do not accept `--profile`; they select the profile from the
+curated registry.
+
 The listing runs outside the sandbox and only reads harness session metadata.
 The harness executable comes from the first existing `exe_candidates` entry in
 `src/harnesses.rs`.

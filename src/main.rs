@@ -68,7 +68,7 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 fn main() {
     let cli = Cli::parse();
     let rc = match cli.cmd {
-        Cmd::Run { opts, cmd } => run_cmd_from_opts(opts, cmd),
+        Cmd::Run { opts, cmd } => run_cmd_from_opts(opts.common, opts.profile, cmd),
         Cmd::Start { harness, opts, cmd } => harness_start::run(
             harness.as_deref(),
             opts,
@@ -1063,10 +1063,10 @@ fn appcontainer_session_facts() -> audit::session_start::SessionStartFacts {
     audit::session_start::SessionStartFacts::appcontainer_dacl(setup::is_elevated())
 }
 
-fn run_cmd_from_opts(opts: cli::RunOptions, cmd: Vec<String>) -> i32 {
+fn run_cmd_from_opts(opts: cli::CommonRunFlags, profile: Option<String>, cmd: Vec<String>) -> i32 {
     run_cmd(
         opts.backend,
-        opts.profile,
+        profile,
         opts.allow_cwd,
         opts.allow,
         opts.read_only,

@@ -378,12 +378,7 @@ pub struct Cli {
 /// `resume`). Flattened into each subcommand so clap exposes one flag set,
 /// one help text, and one parsing path.
 #[derive(clap::Args)]
-pub struct RunOptions {
-    /// Profile name (resolves to %USERPROFILE%\.saife\profiles\<name>.json)
-    /// or a path to a profile JSON file.
-    #[arg(long, value_name = "NAME|PATH")]
-    pub profile: Option<String>,
-
+pub struct CommonRunFlags {
     /// Grant read+write+execute on the current working directory.
     #[arg(long)]
     pub allow_cwd: bool,
@@ -572,6 +567,20 @@ pub struct RunOptions {
     pub plugin_config: Vec<String>,
 }
 
+/// The flags shared by `run` and the harness commands. Harness commands use
+/// [`CommonRunFlags`] directly so `--profile` is not offered on them: they
+/// select their profile from the curated registry instead.
+#[derive(clap::Args)]
+pub struct RunOptions {
+    #[command(flatten)]
+    pub common: CommonRunFlags,
+
+    /// Profile name (resolves to %USERPROFILE%\.saife\profiles\<name>.json)
+    /// or a path to a profile JSON file.
+    #[arg(long, value_name = "NAME|PATH")]
+    pub profile: Option<String>,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum Cmd {
@@ -591,7 +600,7 @@ pub enum Cmd {
         harness: Option<String>,
 
         #[command(flatten)]
-        opts: RunOptions,
+        opts: CommonRunFlags,
 
         /// Extra words appended to the profile's `launch.command`, after `--`.
         #[arg(last = true, allow_hyphen_values = true)]
@@ -608,7 +617,7 @@ pub enum Cmd {
         session: Option<String>,
 
         #[command(flatten)]
-        opts: RunOptions,
+        opts: CommonRunFlags,
 
         /// Extra words appended to the profile's `launch.command`, after `--`.
         #[arg(last = true, allow_hyphen_values = true)]
@@ -621,7 +630,7 @@ pub enum Cmd {
         harness: Option<String>,
 
         #[command(flatten)]
-        opts: RunOptions,
+        opts: CommonRunFlags,
 
         /// Extra words appended to the profile's `launch.command`, after `--`.
         #[arg(last = true, allow_hyphen_values = true)]
@@ -892,9 +901,9 @@ mod tests {
         let Cmd::Run { opts, cmd } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        assert_eq!(opts.plugin, vec!["tngtech".to_string(), "jira".to_string()]);
+        assert_eq!(opts.common.plugin, vec!["tngtech".to_string(), "jira".to_string()]);
         assert_eq!(
-            opts.plugin_dir,
+            opts.common.plugin_dir,
             vec![r"C:\repo\.saife\plugins".to_string(), "rel".to_string()],
             "the order the operator gave is the discovery order"
         );
@@ -921,7 +930,7 @@ mod tests {
             panic!("expected Cmd::Run");
         };
         assert_eq!(
-            opts.plugin_config,
+            opts.common.plugin_config,
             vec![
                 "gh-gateway.policy_file=C:\\me\\.saife\\acme=1.json",
                 "gh-gateway.concurrent=2",
@@ -939,7 +948,7 @@ mod tests {
             panic!("expected Cmd::Run");
         };
         assert!(
-            !opts.runner,
+            !opts.common.runner,
             "a session must not grow a build runner by default"
         );
 
@@ -947,7 +956,7 @@ mod tests {
         let Cmd::Run { opts, cmd } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        assert!(opts.runner, "--runner enables it");
+        assert!(opts.common.runner, "--runner enables it");
         assert_eq!(
             cmd,
             vec!["cmd".to_string()],
@@ -965,7 +974,7 @@ mod tests {
             panic!("expected Cmd::Run");
         };
         assert_eq!(
-            opts.clipboard, None,
+            opts.common.clipboard, None,
             "absent means the profile decides, which defaults to none"
         );
 
@@ -973,7 +982,7 @@ mod tests {
         let Cmd::Run { opts, cmd } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        assert_eq!(opts.clipboard, Some(ClipboardPolicy::Write));
+        assert_eq!(opts.common.clipboard, Some(ClipboardPolicy::Write));
         assert_eq!(
             cmd,
             vec!["cmd".to_string()],
@@ -989,7 +998,7 @@ mod tests {
             let Cmd::Run { opts, .. } = cli.cmd else {
                 panic!("expected Cmd::Run");
             };
-            assert_eq!(opts.clipboard, Some(expected));
+            assert_eq!(opts.common.clipboard, Some(expected));
         }
 
         assert!(
@@ -1169,7 +1178,7 @@ mod tests {
         let Cmd::Run { opts, .. } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        opts.backend
+        opts.common.backend
     }
 
     /// P3.2: the default is `mxc` in a feature build and `appcontainer`
@@ -1539,6 +1548,11 @@ mod tests {
         assert!(cmd.is_empty());
         assert!(!opts.allow_host_loopback);
 
+        assert!(
+            Cli::try_parse_from(["saife", "start", "--profile", "opencode"]).is_err(),
+            "harness commands select their profile from the registry"
+        );
+
         let cli = Cli::parse_from([
             "saife",
             "start",
@@ -1612,7 +1626,7 @@ mod tests {
             panic!("expected Cmd::Run");
         };
         assert!(
-            !opts.allow_lan,
+            !opts.common.allow_lan,
             "the private/LAN deny must be ON unless the operator asks"
         );
 
@@ -1620,7 +1634,7 @@ mod tests {
         let Cmd::Run { opts, cmd } = cli.cmd else {
             panic!("expected Cmd::Run");
         };
-        assert!(opts.allow_lan, "--allow-lan enables the escape hatch");
+        assert!(opts.common.allow_lan, "--allow-lan enables the escape hatch");
         assert_eq!(
             cmd,
             vec!["cmd".to_string()],

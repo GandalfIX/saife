@@ -644,7 +644,8 @@ saife start -- --prompt "hello"   # append to launch.command
 The harness id comes from the curated registry in `src/harnesses.rs`. It
 resolves to the matching profile name in the operator store, never to a path or
 a workspace profile. Missing profile, missing `launch.command`, unknown harness
-id, and `--profile` on a harness command all refuse before a session starts.
+id all refuse before a session starts. `--profile` is not accepted on harness
+commands; they select their profile from the curated registry instead.
 
 Unlike `saife run`, words after `--` on `start`, `continue` and `resume` APPEND
 to `launch.command`. Every `run` flag is accepted and overrides the profile

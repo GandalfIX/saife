@@ -9,7 +9,7 @@
 //! input or file from a workspace becomes a destination path, so installing
 //! skills can never write outside the named skill folder.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -146,11 +146,32 @@ pub struct RealSkillStore;
 
 impl SkillStore for RealSkillStore {
     fn exists(&self, path: &Path) -> bool {
-        path.exists()
+        std::fs::symlink_metadata(path).is_ok()
     }
 
     fn write_skill(&self, path: &Path, files: &[SkillFile]) -> io::Result<()> {
-        if path.exists() {
+        if std::fs::symlink_metadata(path).is_ok() {
+            // A junction or symlink at a skill path can point outside the
+            // skills folder. Removing it recursively would follow the link on
+            // some Windows configurations and delete the operator's data.
+            let meta = std::fs::symlink_metadata(path)?;
+            #[cfg(windows)]
+            let reparse = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            };
+            #[cfg(not(windows))]
+            let reparse = meta.file_type().is_symlink();
+            if reparse || !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "not a plain directory: {}; remove or fix it by hand",
+                        path.display()
+                    ),
+                ));
+            }
             std::fs::remove_dir_all(path)?;
         }
         std::fs::create_dir_all(path)?;
@@ -205,6 +226,7 @@ pub fn run(install_skills: bool, force: bool, harness: Option<&str>) -> Result<(
         return Ok(());
     }
 
+    let explicit = harness.is_some();
     let ids: Vec<&str> = match harness {
         Some(id) => {
             if harnesses::find(id).is_none() {
@@ -229,34 +251,43 @@ pub fn run(install_skills: bool, force: bool, harness: Option<&str>) -> Result<(
 
     for id in ids {
         let Some(skills) = builtin_skills(id) else {
-            println!("[saife] no built-in skills for harness `{id}`");
+            if explicit {
+                bail!("no built-in skills for harness `{id}` yet");
+            }
             continue;
         };
         let Some(dir) = skills_dir(id, &home) else {
             continue;
         };
-        println!("[saife] skills for `{id}` in {}:", dir.display());
+        let _ = writeln!(
+            io::stdout(),
+            "[saife] skills for `{id}` in {}:",
+            dir.display()
+        );
         for skill in skills {
-            println!("  - {}", skill.name);
+            let _ = writeln!(io::stdout(), "  - {}", skill.name);
         }
         for report in install(skills, &dir, force, &store)? {
             match report.status {
                 Status::Installed => {
-                    println!(
+                    let _ = writeln!(
+                        io::stdout(),
                         "[saife] installed {} -> {}",
                         report.name,
                         report.path.display()
                     );
                 }
                 Status::Replaced => {
-                    println!(
+                    let _ = writeln!(
+                        io::stdout(),
                         "[saife] replaced {} -> {}",
                         report.name,
                         report.path.display()
                     );
                 }
                 Status::Skipped => {
-                    println!(
+                    let _ = writeln!(
+                        io::stdout(),
                         "[saife] skipped {} (exists; use --force to replace)",
                         report.name
                     );
@@ -371,5 +402,21 @@ mod tests {
         let files = skill_files(&store, &target);
         assert_eq!(files.len(), 4);
         assert!(!files.contains_key("old-file.txt"));
+    }
+
+    #[test]
+    fn real_store_refuses_to_replace_a_plain_file_at_a_skill_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "saife-skill-guard-{}-{}",
+            std::process::id(),
+            "saife-caps"
+        ));
+        std::fs::write(&dir, b"operator file").unwrap();
+        let err = RealSkillStore
+            .write_skill(&dir, OPENCODE_SKILLS[1].files)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&dir).unwrap(), b"operator file");
+        std::fs::remove_file(&dir).unwrap();
     }
 }

@@ -10,9 +10,10 @@
 //! harness's own "current project" scope. A session in a subfolder is a
 //! different project and is deliberately excluded.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -59,19 +60,61 @@ pub fn opencode_exe() -> Option<PathBuf> {
     harnesses::first_existing_exe(harness, &RealHost)
 }
 
+/// A session listing that hangs must not hang `saife continue` / `resume`.
+const SESSION_LIST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Wait for a child up to `timeout`, then kill it. The caller drains the
+/// child's stdout/stderr on separate threads so a full pipe cannot block it.
+fn wait_bounded(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "the harness session list timed out after {}s",
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Ask the harness for its sessions in `cwd`, filtered to this workdir.
 pub fn list_for_cwd(exe: &Path, cwd: &Path, limit: usize) -> Result<Vec<Session>> {
-    let output = Command::new(exe)
+    let mut child = Command::new(exe)
         .args(["session", "list", "--format", "json", "-n"])
         .arg(limit.to_string())
         .current_dir(cwd)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("could not run {}", exe.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).map(|_| buf)
+    });
+
+    let status = wait_bounded(&mut child, SESSION_LIST_TIMEOUT)?;
+    let stdout = out_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("stdout reader panicked"))??;
+    let stderr = err_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("stderr reader panicked"))??;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
         bail!(
-            "the harness session list failed ({}): {}",
-            output.status,
+            "the harness session list failed ({status}): {}",
             if stderr.is_empty() {
                 "no error details"
             } else {
@@ -79,8 +122,7 @@ pub fn list_for_cwd(exe: &Path, cwd: &Path, limit: usize) -> Result<Vec<Session>
             }
         );
     }
-    let json =
-        String::from_utf8(output.stdout).context("the harness session list was not UTF-8")?;
+    let json = String::from_utf8(stdout).context("the harness session list was not UTF-8")?;
     Ok(for_cwd(parse_list(&json)?, cwd))
 }
 
@@ -99,7 +141,7 @@ pub fn format_picker(sessions: &[Session], now_ms: i64) -> String {
         let title = s.title.replace(['\r', '\n'], " ");
         let title: String = title.chars().take(60).collect();
         out.push_str(&format!(
-            "  {}) {}  {} ({})\n",
+            "  {:>2}) {}  {} ({})\n",
             i + 1,
             s.id,
             title,
@@ -206,11 +248,11 @@ mod tests {
         let filtered = for_cwd(parse_list(FIXTURE).unwrap(), &cwd);
         let rendered = format_picker(&filtered, 1797207521010 + 3_600_000);
         assert!(
-            rendered.contains("  1) ses_new  Newest chat (1h ago)\n"),
+            rendered.contains("   1) ses_new  Newest chat (1h ago)\n"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("  2) ses_old  Older chat ("),
+            rendered.contains("   2) ses_old  Older chat ("),
             "{rendered}"
         );
         assert!(!rendered.contains("Newest\nchat"));
@@ -225,5 +267,39 @@ mod tests {
         assert!(parse_choice("0", 3).is_err());
         assert!(parse_choice("4", 3).is_err());
         assert!(parse_choice("abc", 3).is_err());
+    }
+
+    #[test]
+    fn picker_alignment_is_stable_past_nine_entries() {
+        let sessions: Vec<Session> = (1..=10)
+            .map(|i| Session {
+                id: format!("ses_{i}"),
+                title: "t".to_string(),
+                updated: 1000 + i,
+                directory: r"C:\work".to_string(),
+            })
+            .collect();
+        let rendered = format_picker(&sessions, 1000);
+        assert!(
+            rendered.contains("   9) ses_9  t (just now)\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  10) ses_10  t (just now)\n"),
+            "{rendered}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_bounded_kills_a_slow_child() {
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let err = wait_bounded(&mut child, Duration::from_millis(300)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
     }
 }

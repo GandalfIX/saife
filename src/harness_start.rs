@@ -96,8 +96,10 @@ pub fn build_command(launch: &[String], resume: &[String], extra: &[String]) -> 
 }
 
 fn validate_session_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.chars().any(char::is_whitespace) {
-        return Err("session id must be a single non-empty word".to_string());
+    if id.is_empty() || id.starts_with('-') || id.chars().any(char::is_whitespace) {
+        return Err(
+            "session id must be a single non-empty word that does not start with `-`".to_string(),
+        );
     }
     Ok(())
 }
@@ -132,12 +134,14 @@ fn sessions_in_cwd(harness: &Harness, cwd: &Path) -> Result<Vec<Session>, String
 
 /// Show the numbered picker and read the operator's choice.
 fn choose_session(sessions: &[Session]) -> Option<Session> {
-    println!(
+    let _ = writeln!(
+        io::stdout(),
         "{}",
         harness_sessions::format_picker(sessions, harness_sessions::now_ms())
     );
     loop {
-        print!(
+        let _ = write!(
+            io::stdout(),
             "resume session [1-{}], or press Enter to cancel: ",
             sessions.len()
         );
@@ -159,13 +163,10 @@ fn choose_session(sessions: &[Session]) -> Option<Session> {
 /// Entry point for all three harness commands. Returns the process exit code.
 pub fn run(
     harness: Option<&str>,
-    opts: cli::RunOptions,
+    opts: cli::CommonRunFlags,
     cmd: Vec<String>,
     mode: ResumeMode,
 ) -> i32 {
-    if opts.profile.is_some() {
-        return refuse("harness commands select their profile; remove --profile");
-    }
     let harness = match resolve_harness(harness) {
         Ok(h) => h,
         Err(message) => return refuse(&message),
@@ -224,9 +225,7 @@ pub fn run(
     };
 
     let effective = build_command(&launch, &resume, &cmd);
-    let mut opts = opts;
-    opts.profile = Some(harness.profile.to_string());
-    let rc = run_cmd_from_opts(opts, effective);
+    let rc = run_cmd_from_opts(opts, Some(harness.profile.to_string()), effective);
     if is_fresh && rc == 0 {
         eprintln!("[saife] resume last session: saife continue");
         eprintln!("[saife] pick a session:      saife resume");
@@ -289,6 +288,7 @@ mod tests {
         );
         assert!(resume_args(opencode, "").is_err());
         assert!(resume_args(opencode, "two words").is_err());
+        assert!(resume_args(opencode, "--prompt").is_err());
         let claude = resolve_harness(Some("claude")).unwrap();
         assert!(resume_args(claude, "ses_1").is_err());
     }
