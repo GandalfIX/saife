@@ -8,6 +8,11 @@ minor release may break the profile schema; the error message names the fix.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-26
+
+Short harness commands and opt-in skill installation. No profile schema, CLI or
+audit format break.
+
 ### Added
 
 - **`saife setup --install-skills [harness]` — opt-in skill installation.**
@@ -27,6 +32,25 @@ minor release may break the profile schema; the error message names the fix.
   uses the harness's own `session list --format json` and matches the directory
   exactly. A harness name never resolves to a workspace profile. Skills
   provisioning for other harnesses stays out of this slice.
+
+### Behaviour changes
+
+- **Harness commands use `--session <id>` to resume.** `saife continue` and `saife
+  resume` append `--session <id>` to `launch.command`; extra words after `--` append
+  to that command instead of replacing it (unlike `saife run`). Session discovery
+  runs the harness's `session list --format json` on the host with a 15-second
+  timeout.
+- **`saife setup --install-skills` refuses a junction, symlink or plain file at a
+  skill folder on `--force`** instead of removing it, so a link cannot lead to data
+  loss outside the skills folder.
+
+### Notes
+
+- The arm64 archive is cross-built on x64 and has not been run on ARM hardware. If it
+  misbehaves on an ARM64 machine, the x64 archive under emulation is the fallback while
+  the native path is being fixed.
+- Session discovery and skill installation target OpenCode only. The per-harness
+  lookup tables allow Claude Code and other harnesses later.
 
 ## [0.9.0] - 2026-12-25
 
